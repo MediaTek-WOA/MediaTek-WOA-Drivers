@@ -33,7 +33,8 @@ devices/
     │   └── mtkbat/              # TI BQ28Z610 电量计 + MT6375 充电/OTG
     └── rubens/                  # Redmi K50（MT6895）设备特有外设
         ├── mtkbat/              # TI BQ28Z610（5500 mAh）+ MT6375 完整 OTG 升压补偿/关 WDT
-        └── mtkkeys/             # MT6363 / KPD 电源与音量键（rubens 极性）
+        ├── mtkkeys/             # MT6363 / KPD 电源与音量键（rubens 极性）
+        └── stfts/               # STMicroelectronics FingerTip S (SALIXP) SPI2 5 点触控 HID 迷你端口
 ```
 
 ## 驱动状态
@@ -48,6 +49,7 @@ devices/
 | `devices/xiaomi/yuechu` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375) | Texas Instruments / MediaTek | 已启动；实时电量百分比正常显示 |
 | `devices/xiaomi/rubens` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375, Redmi K50) | Texas Instruments / MediaTek | Redmi K50 实机验证通过；实时电量 + MT6375 完整 5V OTG 升压补偿与关 WDT |
 | `devices/xiaomi/rubens` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons (Redmi K50) | MediaTek | Redmi K50 实机验证通过（KPD=音量下，MT6363=音量上/电源键） |
+| `devices/xiaomi/rubens` | `ACPI\STFT0001` | `stfts.sys` | STMicroelectronics FingerTip S SPI Touchscreen (Redmi K50) | STMicroelectronics | Redmi K50 实机验证通过；SALIXP（`0x3640`）SPI2 5 点超分多点触控正常可用 |
 | `common/tools` | `ACPI\PNP0D10` | `patch_mtk_usbxhci.py` | MediaTek xHCI 周期端点（`EP_BPKTS`）自动补丁工具 | MediaTek / Community | Redmi K50（MT6895）实机验证通过；解决微软原生 ARM64 `USBXHCI.SYS` 键鼠无输入与热插拔问题 |
 | `devices/xiaomi/rothko` | `ACPI\ROTH0001` | `rothkotouch.sys` | Redmi K70 Ultra Goodix GT9916 HID 触摸屏 | Goodix | 驱动与 WinPE 诊断已加入；主机回环测试通过，待实机验证 |
 

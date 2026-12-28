@@ -23,7 +23,7 @@ all: mt6895 yuechu rubens
 
 mt6895: $(OUTDIR)/mtkufs.sys $(OUTDIR)/mtkkeys.sys
 yuechu: $(OUTDIR)/syna3907.sys $(OUTDIR)/mtkbat.sys
-rubens: $(OUTDIR)/rubens/mtkbat.sys $(OUTDIR)/rubens/mtkkeys.sys
+rubens: $(OUTDIR)/rubens/mtkbat.sys $(OUTDIR)/rubens/mtkkeys.sys $(OUTDIR)/rubens/stfts.sys
 
 # Opt-in KMDF target, with its own WDK compiler and linker settings.
 include devices/xiaomi/rothko/goodix/windows/rothkotouch.mk
@@ -68,6 +68,12 @@ $(OUTDIR)/rubens/mtkkeys.obj: devices/xiaomi/rubens/mtkkeys/mtkkeys.c common/inc
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(OUTDIR)/rubens/mtkkeys.sys: $(OUTDIR)/rubens/mtkkeys.obj
+	$(LD) $(LDFLAGS) $< $(LIBDIR)/hidclass.lib $(LIBDIR)/ntoskrnl.lib /out:$@
+
+$(OUTDIR)/rubens/stfts.obj: devices/xiaomi/rubens/stfts/stfts.c common/include/win_wdm.h | $(OUTDIR)/rubens
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUTDIR)/rubens/stfts.sys: $(OUTDIR)/rubens/stfts.obj
 	$(LD) $(LDFLAGS) $< $(LIBDIR)/hidclass.lib $(LIBDIR)/ntoskrnl.lib /out:$@
 
 clean:
