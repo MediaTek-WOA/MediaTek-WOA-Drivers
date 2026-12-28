@@ -514,33 +514,76 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
         sleep_ms(5);
     }
 
-    /* Send CMD_IDENTIFY (0x02) cleanly in Mode 3 and log exact header */
-    SynaSendCmd(ext, TCM_CMD_IDENTIFY, NULL, 0);
+    /* Send CMD_IDENTIFY (0x02) with 4 clean TX variants to crack S3907 MOSI timing/bit-order */
     {
-        uint8_t ir = 0;
-        for (int w = 0; w < 20; w++) {
+        const uint8_t id3[3] = { TCM_CMD_IDENTIFY, 0x00, 0x00 };
+        const uint8_t id4[4] = { TCM_CMD_IDENTIFY, 0x00, 0x00, 0x00 };
+        const struct {
+            const char *tag;
+            uint32_t    tx_mode;   /* full flags incl. TXMSBF/RXMSBF */
+            const uint8_t *buf;
+            uint32_t    len;
+            uint32_t    cfg0;
+        } tests[4] = {
+            { "tx4",  SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA, id4, 4, (4u << 16) | 4u },
+            { "lsbt", SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA,                  id3, 3, (4u << 16) | 4u },
+            { "smp",  SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA | SPI_CMD_SAMPLE_SEL, id3, 3, (4u << 16) | 4u },
+            { "dly",  SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA, id3, 3, (16u << 16) | 16u },
+        };
+
+        for (int t = 0; t < 4; t++) {
+            uint8_t hdr[4] = {0, 0, 0, 0};
+            uint8_t ir = 0;
+            uint32_t saved_cfg0 = (4u << 16) | 4u;
+            mmio_write32(ext->SpiBase, SPI_CFG0_REG, tests[t].cfg0);
+            ext->SpiCmdFlags = (tests[t].tx_mode & ~(SPI_CMD_TXMSBF | SPI_CMD_RXMSBF));
+            MtkSpiCsReset(ext);
             sleep_ms(5);
-            if (SynaIrqAsserted(ext)) { ir = 1; break; }
-        }
-        uint8_t hdr[4] = {0, 0, 0, 0};
-        MtkSpiXfer(ext, NULL, hdr, 4);
-        MtkSpiCsReset(ext);
-        char b[96], *p = b;
-        p = mtk_append_str(p, "syna: id3 irq="); p = mtk_append_hex(p, ir, 1);
-        p = mtk_append_str(p, " hdr=");
-        p = mtk_append_hex(p, hdr[0], 2); p = mtk_append_hex(p, hdr[1], 2);
-        p = mtk_append_hex(p, hdr[2], 2); p = mtk_append_hex(p, hdr[3], 2);
-        p = mtk_append_str(p, "\r\n");
-        mtk_klog(b);
-        if (hdr[0] == TCM_MARKER && hdr[1] == TCM_STATUS_OK) {
-            uint16_t plen = (uint16_t)hdr[2] | ((uint16_t)hdr[3] << 8);
-            if (plen > 0 && plen < 256) {
-                uint8_t tmp[260];
-                KeStallExecutionProcessor(50);
-                MtkSpiXfer(ext, NULL, tmp, (uint32_t)plen + 3u);
+
+            /* Inline single-shot TX with exact tx_mode bits */
+            {
+                volatile void *base = ext->SpiBase;
+                uint32_t cfg1 = ((tests[t].len - 1u) << 16) | 2u;
+                mmio_write32(base, SPI_CFG1_REG, cfg1);
+                uint32_t val = 0;
+                for (uint32_t b = 0; b < tests[t].len; b++) val |= ((uint32_t)tests[t].buf[b]) << (b * 8);
+                mmio_write32(base, SPI_TX_DATA_REG, val);
+                mmio_write32(base, SPI_CMD_REG, tests[t].tx_mode | SPI_CMD_ACT);
+                uint32_t to = 5000;
+                while (to-- && !(mmio_read32(base, SPI_STATUS0_REG) & 0x3u)) KeStallExecutionProcessor(2);
+                (void)mmio_read32(base, SPI_RX_DATA_REG);
                 MtkSpiCsReset(ext);
             }
+            for (int w = 0; w < 20; w++) {
+                sleep_ms(5);
+                if (SynaIrqAsserted(ext)) { ir = 1; break; }
+            }
+            MtkSpiXfer(ext, NULL, hdr, 4);
+            MtkSpiCsReset(ext);
+            mmio_write32(ext->SpiBase, SPI_CFG0_REG, saved_cfg0);
+
+            {
+                char b[96], *p = b;
+                p = mtk_append_str(p, "syna: "); p = mtk_append_str(p, tests[t].tag);
+                p = mtk_append_str(p, " irq="); p = mtk_append_hex(p, ir, 1);
+                p = mtk_append_str(p, " hdr=");
+                p = mtk_append_hex(p, hdr[0], 2); p = mtk_append_hex(p, hdr[1], 2);
+                p = mtk_append_hex(p, hdr[2], 2); p = mtk_append_hex(p, hdr[3], 2);
+                p = mtk_append_str(p, "\r\n");
+                mtk_klog(b);
+            }
+            if (hdr[0] == TCM_MARKER && hdr[1] == TCM_STATUS_OK) {
+                uint16_t plen = (uint16_t)hdr[2] | ((uint16_t)hdr[3] << 8);
+                if (plen > 0 && plen < 256) {
+                    uint8_t tmp[260];
+                    KeStallExecutionProcessor(50);
+                    MtkSpiXfer(ext, NULL, tmp, (uint32_t)plen + 3u);
+                    MtkSpiCsReset(ext);
+                }
+                break;
+            }
         }
+        ext->SpiCmdFlags = SPI_CMD_CPOL | SPI_CMD_CPHA;
     }
 
     /* Enable REPORT_TOUCH (0x11) via CMD_ENABLE_REPORT (0x05) */
