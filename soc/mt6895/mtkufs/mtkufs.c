@@ -335,15 +335,23 @@ typedef struct __attribute__((aligned(4096))) _MTKUFS_DMA_REGION {
     uint8_t               bounce[UFS_BOUNCE_SIZE]; /* Non-cached DMA bounce buffer (100% _CCA=0 coherent) */
 } MTKUFS_DMA_REGION;
 
+typedef struct _MTKUFS_SRB_EXT {
+    PSTOR_SCATTER_GATHER_LIST Sgl;
+    PVOID                     MappedVa;
+    ULONG                     MappedLen;
+} MTKUFS_SRB_EXT;
+
 typedef struct _MTKUFS_DEV_EXT {
     volatile void         *MmioBase;
     MTKUFS_DMA_REGION     *Dma;
     STOR_PHYSICAL_ADDRESS  DmaPhys;
     PSCSI_REQUEST_BLOCK    ActiveSrb;
+    KDPC                   CompleteDpc;
     uint64_t               Lun2TotalBlocks;
     uint8_t                TaskTag;
     BOOLEAN                HwReady;
     BOOLEAN                ActiveUseBounce;
+    BOOLEAN                ActiveIsRwBounce;
 } MTKUFS_DEV_EXT;
 
 /* Debug counters written at DIRQL/DISPATCH_LEVEL, read by PASSIVE_LEVEL klog thread */
@@ -431,6 +439,18 @@ static uint32_t bswap32(uint32_t v) {
            ((v & 0xFF000000u) >> 24);
 }
 
+static VOID MtkUfsCompleteDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2);
+
+static inline VOID MtkUfsReleaseMappedVa(PSCSI_REQUEST_BLOCK Srb)
+{
+    MTKUFS_SRB_EXT *srbExt = Srb ? (MTKUFS_SRB_EXT *)Srb->SrbExtension : NULL;
+    if (srbExt && srbExt->MappedVa) {
+        MmUnmapIoSpace(srbExt->MappedVa, srbExt->MappedLen);
+        srbExt->MappedVa = NULL;
+        srbExt->MappedLen = 0;
+    }
+}
+
 static ULONG MtkUfsFindAdapter(
     PVOID HwDeviceExtension,
     PVOID HwContext,
@@ -509,7 +529,7 @@ static ULONG MtkUfsFindAdapter(
     ConfigInfo->AutoRequestSense            = TRUE;
     ConfigInfo->TaggedQueuing               = TRUE;
     ConfigInfo->MultipleRequestPerLu        = TRUE;
-    ConfigInfo->MapBuffers                  = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
+    ConfigInfo->MapBuffers                  = STOR_MAP_NON_READ_WRITE_BUFFERS;
     ConfigInfo->SynchronizationModel        = StorSynchronizeFullDuplex;
     ConfigInfo->MaxNumberOfIO               = 1;
     ConfigInfo->MaxIOsPerLun                = 1;
@@ -528,6 +548,8 @@ static ULONG MtkUfsFindAdapter(
     uintptr_t aligned = (raw + 1023u) & ~(uintptr_t)1023u;
     ext->Dma = (MTKUFS_DMA_REGION *)aligned;
     zero_mem(ext->Dma, sizeof(MTKUFS_DMA_REGION));
+
+    KeInitializeDpc(&ext->CompleteDpc, MtkUfsCompleteDpc, ext);
 
     ULONG physLen = sizeof(MTKUFS_DMA_REGION);
     ext->DmaPhys = StorPortGetPhysicalAddress(HwDeviceExtension, NULL, ext->Dma, &physLen);
@@ -598,6 +620,36 @@ static BOOLEAN MtkUfsInitialize(PVOID HwDeviceExtension)
     return TRUE;
 }
 
+static VOID MtkUfsCompleteDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2)
+{
+    MTKUFS_DEV_EXT *ext = (MTKUFS_DEV_EXT *)DeferredContext;
+    PSCSI_REQUEST_BLOCK srb = (PSCSI_REQUEST_BLOCK)SystemArgument1;
+    MTKUFS_SRB_EXT *srbExt = srb ? (MTKUFS_SRB_EXT *)srb->SrbExtension : NULL;
+
+    if (srb && srbExt && srbExt->MappedVa) {
+        if ((srb->SrbStatus & 0x3Fu) == SRB_STATUS_SUCCESS &&
+            (srb->SrbFlags & SRB_FLAGS_DATA_IN) &&
+            srb->DataTransferLength > 0 &&
+            srb->DataTransferLength <= srbExt->MappedLen)
+        {
+            copy_mem(srbExt->MappedVa, ext->Dma->bounce, srb->DataTransferLength);
+            dsb_sy();
+        }
+        MmUnmapIoSpace(srbExt->MappedVa, srbExt->MappedLen);
+        srbExt->MappedVa = NULL;
+        srbExt->MappedLen = 0;
+    }
+
+    ext->ActiveSrb = NULL;
+    ext->ActiveUseBounce = FALSE;
+    ext->ActiveIsRwBounce = FALSE;
+    if (srb) {
+        g_ufs_last_st = srb->SrbStatus;
+        StorPortNotification(RequestComplete, ext, srb);
+    }
+    StorPortNotification(NextRequest, ext);
+}
+
 static void MtkUfsFinishSrb(MTKUFS_DEV_EXT *ext, PSCSI_REQUEST_BLOCK srb)
 {
     UTP_TRANSFER_REQ_DESC *utrd = &ext->Dma->utrl[0];
@@ -626,11 +678,11 @@ static void MtkUfsFinishSrb(MTKUFS_DEV_EXT *ext, PSCSI_REQUEST_BLOCK srb)
             if ((resp[1] & 0x20u) && resid <= srb->DataTransferLength) {
                 srb->DataTransferLength -= resid;
             }
-            /* Copy out from non-cached bounce buffer to Storport-mapped cached DataBuffer (_CCA=0 safe, DIRQL safe) */
-            if (ext->ActiveUseBounce) {
+            /* Small control cmds (INQUIRY / READ CAPACITY) copy out directly */
+            if (ext->ActiveUseBounce && !ext->ActiveIsRwBounce) {
                 const uint8_t *db = ext->Dma->bounce;
                 uint8_t op = srb->Cdb[0];
-                if ((srb->SrbFlags & SRB_FLAGS_DATA_IN) &&
+                if ((op == 0x12u || op == 0x25u || op == 0x9Eu) &&
                     srb->DataBuffer && srb->DataTransferLength > 0 &&
                     srb->DataTransferLength <= sizeof(ext->Dma->bounce))
                 {
@@ -672,29 +724,44 @@ static void MtkUfsFinishSrb(MTKUFS_DEV_EXT *ext, PSCSI_REQUEST_BLOCK srb)
         }
     }
 
+    if (ext->ActiveIsRwBounce) {
+        /* Copy-out + MmUnmapIoSpace + RequestComplete must run at DISPATCH_LEVEL */
+        KeInsertQueueDpc(&ext->CompleteDpc, srb, NULL);
+        return;
+    }
+
     ext->ActiveSrb = NULL;
     ext->ActiveUseBounce = FALSE;
+    ext->ActiveIsRwBounce = FALSE;
     g_ufs_last_st = srb->SrbStatus;
     StorPortNotification(RequestComplete, ext, srb);
     StorPortNotification(NextRequest, ext);
 }
-
-typedef struct _MTKUFS_SRB_EXT {
-    PSTOR_SCATTER_GATHER_LIST Sgl;
-} MTKUFS_SRB_EXT;
 
 static BOOLEAN MtkUfsBuildIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 {
     MTKUFS_SRB_EXT *srbExt = (MTKUFS_SRB_EXT *)Srb->SrbExtension;
     if (srbExt) {
         srbExt->Sgl = NULL;
+        srbExt->MappedVa = NULL;
+        srbExt->MappedLen = 0;
         if (Srb->Function == SRB_FUNCTION_EXECUTE_SCSI &&
             Srb->DataTransferLength > 0 &&
+            Srb->DataTransferLength <= UFS_BOUNCE_SIZE &&
             (Srb->SrbFlags & (SRB_FLAGS_DATA_IN | SRB_FLAGS_DATA_OUT)) &&
             Srb->Cdb[0] != 0x12u && Srb->Cdb[0] != 0x25u && Srb->Cdb[0] != 0x9Eu &&
             Srb->Cdb[0] != 0xA0u)
         {
             srbExt->Sgl = StorPortGetScatterGatherList(HwDeviceExtension, Srb);
+            if (srbExt->Sgl && srbExt->Sgl->NumberOfElements == 1) {
+                srbExt->MappedVa = MmMapIoSpace(
+                    srbExt->Sgl->List[0].PhysicalAddress,
+                    Srb->DataTransferLength,
+                    MmCached);
+                if (srbExt->MappedVa) {
+                    srbExt->MappedLen = Srb->DataTransferLength;
+                }
+            }
         }
     }
     return TRUE;
@@ -785,6 +852,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             if (hits_primary || hits_backup) {
                 DbgPrint("mtkufs: GPT guard silently dropped WRITE lba=%llu cnt=%u\n",
                          (unsigned long long)lba, cnt);
+                MtkUfsReleaseMappedVa(Srb);
                 Srb->ScsiStatus = SCSISTAT_GOOD;
                 Srb->SrbStatus  = SRB_STATUS_SUCCESS;
                 StorPortNotification(RequestComplete, ext, Srb);
@@ -795,6 +863,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     }
 
     if (!ext->HwReady) {
+        MtkUfsReleaseMappedVa(Srb);
         Srb->SrbStatus = SRB_STATUS_ERROR;
         StorPortNotification(RequestComplete, ext, Srb);
         return TRUE;
@@ -802,6 +871,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 
     if (ext->ActiveSrb != NULL) {
         g_ufs_busy_cnt++;
+        MtkUfsReleaseMappedVa(Srb);
         Srb->SrbStatus = SRB_STATUS_BUSY;
         StorPortNotification(RequestComplete, ext, Srb);
         StorPortNotification(NextRequest, ext);
@@ -839,31 +909,53 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     copy_mem(&cmd[16], Srb->Cdb, cdbLen);
 
     /* Build PRDT: route ALL transfers through non-cached bounce[] for 100% _CCA=0 coherency.
-     * STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE guarantees Srb->DataBuffer is a valid
-     * nonpaged cached kernel VA safe to access at both StartIo and DIRQL. */
+     * Small control cmds copy via Srb->DataBuffer; R/W cmds use MmMapIoSpace(MmCached) from
+     * BuildIo + DPC copy-out/unmap at DISPATCH_LEVEL (never touches Srb->DataBuffer on R/W). */
     uint16_t prdt_count = 0;
     ext->ActiveUseBounce = FALSE;
+    ext->ActiveIsRwBounce = FALSE;
     if (Srb->DataTransferLength > 0 && utrd_dd != 0) {
-        if (!Srb->DataBuffer || Srb->DataTransferLength > sizeof(ext->Dma->bounce)) {
-            g_ufs_sgl_fail++;
-            Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-            g_ufs_last_st = Srb->SrbStatus;
-            StorPortNotification(RequestComplete, ext, Srb);
-            StorPortNotification(NextRequest, ext);
-            return TRUE;
-        }
-        if (Srb->SrbFlags & SRB_FLAGS_DATA_OUT) {
-            copy_mem(ext->Dma->bounce, Srb->DataBuffer, Srb->DataTransferLength);
-        } else {
+        BOOLEAN is_small_ctrl = (Srb->SrbFlags & SRB_FLAGS_DATA_IN) &&
+                                (Srb->DataTransferLength <= sizeof(ext->Dma->bounce)) &&
+                                (Srb->Cdb[0] == 0x12u || Srb->Cdb[0] == 0x25u || Srb->Cdb[0] == 0x9Eu);
+        if (is_small_ctrl) {
             zero_mem(ext->Dma->bounce, Srb->DataTransferLength);
+            uint64_t pa = (uint64_t)ext->DmaPhys.QuadPart + offsetof(MTKUFS_DMA_REGION, bounce);
+            ext->Dma->prdt[0].base_lo  = (uint32_t)(pa & 0xFFFFFFFFu);
+            ext->Dma->prdt[0].base_hi  = (uint32_t)(pa >> 32);
+            ext->Dma->prdt[0].reserved = 0;
+            ext->Dma->prdt[0].size     = (Srb->DataTransferLength > 0) ? (Srb->DataTransferLength - 1u) : 0;
+            prdt_count = 1;
+            ext->ActiveUseBounce = TRUE;
+        } else {
+            MTKUFS_SRB_EXT *srbExt = (MTKUFS_SRB_EXT *)Srb->SrbExtension;
+            if (!srbExt || !srbExt->MappedVa || Srb->DataTransferLength > srbExt->MappedLen) {
+                g_ufs_sgl_fail++;
+                if (srbExt && srbExt->MappedVa) {
+                    MmUnmapIoSpace(srbExt->MappedVa, srbExt->MappedLen);
+                    srbExt->MappedVa = NULL;
+                    srbExt->MappedLen = 0;
+                }
+                Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+                g_ufs_last_st = Srb->SrbStatus;
+                StorPortNotification(RequestComplete, ext, Srb);
+                StorPortNotification(NextRequest, ext);
+                return TRUE;
+            }
+            if (Srb->SrbFlags & SRB_FLAGS_DATA_OUT) {
+                copy_mem(ext->Dma->bounce, srbExt->MappedVa, Srb->DataTransferLength);
+            } else {
+                zero_mem(ext->Dma->bounce, Srb->DataTransferLength);
+            }
+            uint64_t pa = (uint64_t)ext->DmaPhys.QuadPart + offsetof(MTKUFS_DMA_REGION, bounce);
+            ext->Dma->prdt[0].base_lo  = (uint32_t)(pa & 0xFFFFFFFFu);
+            ext->Dma->prdt[0].base_hi  = (uint32_t)(pa >> 32);
+            ext->Dma->prdt[0].reserved = 0;
+            ext->Dma->prdt[0].size     = (Srb->DataTransferLength > 0) ? (Srb->DataTransferLength - 1u) : 0;
+            prdt_count = 1;
+            ext->ActiveUseBounce = TRUE;
+            ext->ActiveIsRwBounce = TRUE;
         }
-        uint64_t pa = (uint64_t)ext->DmaPhys.QuadPart + offsetof(MTKUFS_DMA_REGION, bounce);
-        ext->Dma->prdt[0].base_lo  = (uint32_t)(pa & 0xFFFFFFFFu);
-        ext->Dma->prdt[0].base_hi  = (uint32_t)(pa >> 32);
-        ext->Dma->prdt[0].reserved = 0;
-        ext->Dma->prdt[0].size     = (Srb->DataTransferLength > 0) ? (Srb->DataTransferLength - 1u) : 0;
-        prdt_count = 1;
-        ext->ActiveUseBounce = TRUE;
     }
 
     /* Populate UTRD slot 0 */
@@ -966,7 +1058,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.SpecificLuExtensionSize  = 0;
     init.SrbExtensionSize         = sizeof(MTKUFS_SRB_EXT);
     init.NumberOfAccessRanges     = 1;
-    init.MapBuffers               = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
+    init.MapBuffers               = STOR_MAP_NON_READ_WRITE_BUFFERS;
     init.NeedPhysicalAddresses    = TRUE;
     init.AutoRequestSense         = TRUE;
     init.TaggedQueuing            = TRUE;

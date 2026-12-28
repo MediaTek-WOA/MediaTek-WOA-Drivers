@@ -530,6 +530,8 @@ DECLSPEC_IMPORT NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitRe
 DECLSPEC_IMPORT NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
 DECLSPEC_IMPORT VOID     KeStallExecutionProcessor(ULONG MicroSeconds);
 DECLSPEC_IMPORT VOID     KeInitializeSpinLock(PKSPIN_LOCK SpinLock);
+DECLSPEC_IMPORT VOID     KeInitializeDpc(PKDPC Dpc, PVOID DeferredRoutine, PVOID DeferredContext);
+DECLSPEC_IMPORT BOOLEAN  KeInsertQueueDpc(PKDPC Dpc, PVOID SystemArgument1, PVOID SystemArgument2);
 DECLSPEC_IMPORT KIRQL    KeAcquireSpinLockRaiseToDpc(PKSPIN_LOCK SpinLock);
 DECLSPEC_IMPORT VOID     KeReleaseSpinLock(PKSPIN_LOCK SpinLock, KIRQL NewIrql);
 DECLSPEC_IMPORT NTSTATUS IoCreateDevice(PDRIVER_OBJECT DriverObject, ULONG DeviceExtensionSize, PUNICODE_STRING DeviceName, DEVICE_TYPE DeviceType, ULONG DeviceCharacteristics, BOOLEAN Exclusive, PDEVICE_OBJECT *DeviceObject);
