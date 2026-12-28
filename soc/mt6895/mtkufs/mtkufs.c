@@ -732,7 +732,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         } else {
             g_ufs_sgl_n = 0xEE;
         }
-        if (g_ufs_r_cnt > 1) {
+        if (g_ufs_r_cnt > 16) {
             Srb->ScsiStatus = SCSISTAT_GOOD;
             Srb->SrbStatus  = SRB_STATUS_ERROR;
             StorPortNotification(RequestComplete, ext, Srb);
