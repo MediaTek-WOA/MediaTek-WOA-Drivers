@@ -722,7 +722,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     g_ufs_start_cnt++;
     g_ufs_last_op = Srb->Cdb[0];
 
-    /* Diagnostic: cap real READ(10/16) at 4 requests and record max SGL count/length */
+    /* Track real READ(10/16) requests and max SGL count/length (cap removed after NextRequest fix) */
     if (Srb->Cdb[0] == 0x28u || Srb->Cdb[0] == 0x88u) {
         MTKUFS_SRB_EXT *srbExt = (MTKUFS_SRB_EXT *)Srb->SrbExtension;
         PSTOR_SCATTER_GATHER_LIST sgl = srbExt ? srbExt->Sgl : NULL;
@@ -735,13 +735,6 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             if (Srb->DataTransferLength > g_ufs_sgl_maxl) g_ufs_sgl_maxl = Srb->DataTransferLength;
         } else {
             g_ufs_sgl_n = 0xEE;
-        }
-        if (g_ufs_r_cnt > 2) {
-            Srb->ScsiStatus = SCSISTAT_GOOD;
-            Srb->SrbStatus  = SRB_STATUS_ERROR;
-            StorPortNotification(RequestComplete, ext, Srb);
-            StorPortNotification(NextRequest, ext);
-            return TRUE;
         }
     }
 
@@ -785,6 +778,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                 Srb->ScsiStatus = SCSISTAT_GOOD;
                 Srb->SrbStatus  = SRB_STATUS_SUCCESS;
                 StorPortNotification(RequestComplete, ext, Srb);
+                StorPortNotification(NextRequest, ext);
                 return TRUE;
             }
         }
@@ -800,6 +794,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         g_ufs_busy_cnt++;
         Srb->SrbStatus = SRB_STATUS_BUSY;
         StorPortNotification(RequestComplete, ext, Srb);
+        StorPortNotification(NextRequest, ext);
         return TRUE;
     }
 
