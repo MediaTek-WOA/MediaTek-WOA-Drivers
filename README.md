@@ -13,7 +13,9 @@ Drivers are separated into **common**, **SoC-shared**, and **device-specific** l
 ```text
 common/
 ├── include/win_wdm.h            # Shared ARM64 WDM headers & klog helpers
-└── tools/sign_pe.py             # Pure-Linux Authenticode PE signer
+└── tools/
+    ├── sign_pe.py               # Pure-Linux Authenticode PE signer
+    └── patch_mtk_usbxhci.py     # ARM64 USBXHCI.SYS MediaTek EP_BPKTS periodic scheduler patcher
 
 soc/
 ├── mt6789/
@@ -26,9 +28,12 @@ devices/
 └── xiaomi/
     ├── yunluo/                  # Redmi Pad
     │   └── nt36523/             # Novatek GPIO SPI touchscreen
-    └── yuechu/                  # Xiaomi Civi 3 specific peripherals
-        ├── syna3907/            # Synaptics S3907 SPI2 TCM touchscreen HID miniport
-        └── mtkbat/              # TI BQ28Z610 fuel gauge + MT6375 charger/OTG
+    ├── yuechu/                  # Xiaomi Civi 3 specific peripherals
+    │   ├── syna3907/            # Synaptics S3907 SPI2 TCM touchscreen HID miniport
+    │   └── mtkbat/              # TI BQ28Z610 fuel gauge + MT6375 charger/OTG
+    └── rubens/                  # Redmi K50 (MT6895) specific peripherals
+        ├── mtkbat/              # TI BQ28Z610 (5500 mAh) + MT6375 full OTG boost / WDT-off
+        └── mtkkeys/             # MT6363 / KPD Power & Volume buttons (rubens polarity)
 ```
 
 ## Driver Status
@@ -41,6 +46,9 @@ devices/
 | `soc/mt6895` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons | MediaTek | Working (Power / Volume keys verified on hardware) |
 | `devices/xiaomi/yuechu` | `ACPI\SYNA3907` | `syna3907.sys` | Synaptics S3907 SPI Touchscreen | Synaptics | Started; SPI2 TCM Mode 3 communication verified; touch report WIP |
 | `devices/xiaomi/yuechu` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375) | Texas Instruments / MediaTek | Started; live battery % working |
+| `devices/xiaomi/rubens` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375, Redmi K50) | Texas Instruments / MediaTek | Verified on Redmi K50; live battery % + 5V OTG boost (full compensation, WDT off) |
+| `devices/xiaomi/rubens` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons (Redmi K50) | MediaTek | Verified on Redmi K50 (KPD=VolDown, MT6363=VolUp/Power) |
+| `common/tools` | `ACPI\PNP0D10` | `patch_mtk_usbxhci.py` | MediaTek xHCI Periodic Endpoint (`EP_BPKTS`) Patcher | MediaTek / Community | Verified on Redmi K50 (MT6895); fixes USB keyboard, mouse & hotplug on inbox ARM64 `USBXHCI.SYS` |
 
 ## Building
 
@@ -55,6 +63,7 @@ make LIBDIR=/path/to/arm64-libs all
 # Or build by target
 make LIBDIR=/path/to/arm64-libs mt6895
 make LIBDIR=/path/to/arm64-libs yuechu
+make LIBDIR=/path/to/arm64-libs rubens
 ```
 
 ## Contributing

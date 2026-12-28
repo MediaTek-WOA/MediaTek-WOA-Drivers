@@ -13,7 +13,9 @@
 ```text
 common/
 ├── include/win_wdm.h            # 公共 ARM64 WDM 头文件与 klog 辅助函数
-└── tools/sign_pe.py             # 纯 Linux Authenticode PE 签名工具
+└── tools/
+    ├── sign_pe.py               # 纯 Linux Authenticode PE 签名工具
+    └── patch_mtk_usbxhci.py     # ARM64 USBXHCI.SYS MediaTek EP_BPKTS 周期端点自动补丁工具
 
 soc/
 ├── mt6789/
@@ -26,9 +28,12 @@ devices/
 └── xiaomi/
     ├── yunluo/                  # Redmi Pad
     │   └── nt36523/             # Novatek GPIO SPI 触摸屏
-    └── yuechu/                  # Xiaomi Civi 3 设备特有外设
-        ├── syna3907/            # Synaptics S3907 SPI2 TCM 触摸屏 HID 迷你端口
-        └── mtkbat/              # TI BQ28Z610 电量计 + MT6375 充电/OTG
+    ├── yuechu/                  # Xiaomi Civi 3 设备特有外设
+    │   ├── syna3907/            # Synaptics S3907 SPI2 TCM 触摸屏 HID 迷你端口
+    │   └── mtkbat/              # TI BQ28Z610 电量计 + MT6375 充电/OTG
+    └── rubens/                  # Redmi K50（MT6895）设备特有外设
+        ├── mtkbat/              # TI BQ28Z610（5500 mAh）+ MT6375 完整 OTG 升压补偿/关 WDT
+        └── mtkkeys/             # MT6363 / KPD 电源与音量键（rubens 极性）
 ```
 
 ## 驱动状态
@@ -41,6 +46,9 @@ devices/
 | `soc/mt6895` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons | MediaTek | 正常可用（电源/音量键实机验证通过） |
 | `devices/xiaomi/yuechu` | `ACPI\SYNA3907` | `syna3907.sys` | Synaptics S3907 SPI Touchscreen | Synaptics | 已启动；SPI2 TCM Mode 3 通信已打通；触摸上报调试中 |
 | `devices/xiaomi/yuechu` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375) | Texas Instruments / MediaTek | 已启动；实时电量百分比正常显示 |
+| `devices/xiaomi/rubens` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375, Redmi K50) | Texas Instruments / MediaTek | Redmi K50 实机验证通过；实时电量 + MT6375 完整 5V OTG 升压补偿与关 WDT |
+| `devices/xiaomi/rubens` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons (Redmi K50) | MediaTek | Redmi K50 实机验证通过（KPD=音量下，MT6363=音量上/电源键） |
+| `common/tools` | `ACPI\PNP0D10` | `patch_mtk_usbxhci.py` | MediaTek xHCI 周期端点（`EP_BPKTS`）自动补丁工具 | MediaTek / Community | Redmi K50（MT6895）实机验证通过；解决微软原生 ARM64 `USBXHCI.SYS` 键鼠无输入与热插拔问题 |
 
 ## 编译
 
@@ -55,6 +63,7 @@ make LIBDIR=/path/to/arm64-libs all
 # 或按 SoC / 机型编译
 make LIBDIR=/path/to/arm64-libs mt6895
 make LIBDIR=/path/to/arm64-libs yuechu
+make LIBDIR=/path/to/arm64-libs rubens
 ```
 
 ## 贡献规范

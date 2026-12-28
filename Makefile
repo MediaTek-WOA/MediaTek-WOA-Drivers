@@ -19,13 +19,17 @@ LDFLAGS := /machine:arm64 /subsystem:native,10.00 /osversion:10.00 /driver:wdm \
            /entry:DriverEntry /nodefaultlib /tsaware:no /fixed:no /dynamicbase \
            /base:0x140000000 /opt:ref /opt:icf /incremental:no /integritycheck:no
 
-all: mt6895 yuechu
+all: mt6895 yuechu rubens
 
 mt6895: $(OUTDIR)/mtkufs.sys $(OUTDIR)/mtkkeys.sys
 yuechu: $(OUTDIR)/syna3907.sys $(OUTDIR)/mtkbat.sys
+rubens: $(OUTDIR)/rubens/mtkbat.sys $(OUTDIR)/rubens/mtkkeys.sys
 
 $(OUTDIR):
 	mkdir -p $(OUTDIR)
+
+$(OUTDIR)/rubens:
+	mkdir -p $(OUTDIR)/rubens
 
 $(OUTDIR)/mtkufs.obj: soc/mt6895/mtkufs/mtkufs.c common/include/win_wdm.h | $(OUTDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -51,7 +55,19 @@ $(OUTDIR)/mtkbat.obj: devices/xiaomi/yuechu/mtkbat/mtkbat.c common/include/win_w
 $(OUTDIR)/mtkbat.sys: $(OUTDIR)/mtkbat.obj
 	$(LD) $(LDFLAGS) $< $(LIBDIR)/battc.lib $(LIBDIR)/ntoskrnl.lib /out:$@
 
+$(OUTDIR)/rubens/mtkbat.obj: devices/xiaomi/rubens/mtkbat/mtkbat.c common/include/win_wdm.h | $(OUTDIR)/rubens
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUTDIR)/rubens/mtkbat.sys: $(OUTDIR)/rubens/mtkbat.obj
+	$(LD) $(LDFLAGS) $< $(LIBDIR)/battc.lib $(LIBDIR)/ntoskrnl.lib /out:$@
+
+$(OUTDIR)/rubens/mtkkeys.obj: devices/xiaomi/rubens/mtkkeys/mtkkeys.c common/include/win_wdm.h | $(OUTDIR)/rubens
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUTDIR)/rubens/mtkkeys.sys: $(OUTDIR)/rubens/mtkkeys.obj
+	$(LD) $(LDFLAGS) $< $(LIBDIR)/hidclass.lib $(LIBDIR)/ntoskrnl.lib /out:$@
+
 clean:
 	rm -rf $(OUTDIR)
 
-.PHONY: all mt6895 yuechu clean
+.PHONY: all mt6895 yuechu rubens clean
