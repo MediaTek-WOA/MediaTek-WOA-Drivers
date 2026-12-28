@@ -666,6 +666,7 @@ static void MtkUfsFinishSrb(MTKUFS_DEV_EXT *ext, PSCSI_REQUEST_BLOCK srb)
     ext->ActiveUseBounce = FALSE;
     g_ufs_last_st = srb->SrbStatus;
     StorPortNotification(RequestComplete, ext, srb);
+    StorPortNotification(NextRequest, ext);
 }
 
 typedef struct _MTKUFS_SRB_EXT {
@@ -735,10 +736,11 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         } else {
             g_ufs_sgl_n = 0xEE;
         }
-        if (g_ufs_r_cnt > 4) {
+        if (g_ufs_r_cnt > 2) {
             Srb->ScsiStatus = SCSISTAT_GOOD;
             Srb->SrbStatus  = SRB_STATUS_ERROR;
             StorPortNotification(RequestComplete, ext, Srb);
+            StorPortNotification(NextRequest, ext);
             return TRUE;
         }
     }
