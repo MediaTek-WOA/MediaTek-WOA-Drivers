@@ -847,11 +847,12 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         } else {
             MTKUFS_SRB_EXT *srbExt = (MTKUFS_SRB_EXT *)Srb->SrbExtension;
             PSTOR_SCATTER_GATHER_LIST sgl = srbExt ? srbExt->Sgl : NULL;
-            if (!sgl || sgl->NumberOfElements == 0 || sgl->NumberOfElements > UFS_MAX_PRDT) {
+            if (!sgl || sgl->NumberOfElements == 0 || sgl->NumberOfElements > 1) {
                 g_ufs_sgl_fail++;
                 Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
                 g_ufs_last_st = Srb->SrbStatus;
                 StorPortNotification(RequestComplete, ext, Srb);
+                StorPortNotification(NextRequest, ext);
                 return TRUE;
             }
             for (ULONG i = 0; i < sgl->NumberOfElements; i++) {
