@@ -31,8 +31,8 @@ devices/
 
 | Scope | ACPI ID | Driver | Device Description | Vendor | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `soc/mt6895` | `ACPI\MTKU0001` | `mtkufs.sys` | MediaTek MT6895 UFS 3.1 Host Controller | MediaTek | Started; real model & 256 GB enumerated (`SAMSUNG KLUEG8UHGC-B0E1`); `READ(10/16)` WIP |
-| `soc/mt6895` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons | MediaTek | Started; SPMI/KPD idle state verified |
+| `soc/mt6895` | `ACPI\MTKU0001` | `mtkufs.sys` | MediaTek MT6895 UFS 3.1 Host Controller | MediaTek | Started; real model & 256 GB enumerated (`SAMSUNG KLUEG8UHGC-B0E1`); single-segment DMA verified |
+| `soc/mt6895` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons | MediaTek | Working (Power / Volume keys verified on hardware) |
 | `devices/xiaomi/yuechu` | `ACPI\SYNA3907` | `syna3907.sys` | Synaptics S3907 SPI Touchscreen | Synaptics | Started; SPI2 TCM Mode 3 communication verified; touch report WIP |
 | `devices/xiaomi/yuechu` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375) | Texas Instruments / MediaTek | Started; live battery % working |
 
