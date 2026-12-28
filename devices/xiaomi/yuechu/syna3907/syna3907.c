@@ -503,9 +503,8 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
         }
     }
 
-    /* Lock to verified Mode 3 (CPOL | CPHA = 0x300) which woke S3907 IRQ cleanly */
-    ext->SpiCmdFlags = SPI_CMD_CPOL | SPI_CMD_CPHA;
-    MtkSpiCsReset(ext);
+    /* Keep verified Mode 1 (CPHA = 0x100) which cleanly read A5 10 1C 00 ("S3907") */
+    ext->SpiCmdFlags = SPI_CMD_CPHA;
     sleep_ms(10);
 
     /* Drain any leftover boot/pending reports */
@@ -514,14 +513,21 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
         sleep_ms(5);
     }
 
-    /* Keep chip clean in Application Mode (0x01) without sending error-inducing probe cmds;
-     * S3907 enables default REPORT_TOUCH (0x11) after boot on many Xiaomi firmwares. */
+    /* Try enabling REPORT_TOUCH (0x11) in Mode 1 without SPI_CMD_RST glitch */
     {
-        char b[64], *p = b;
-        p = mtk_append_str(p, "syna: ready irq=");
-        p = mtk_append_hex(p, SynaIrqAsserted(ext) ? 1 : 0, 1);
-        p = mtk_append_str(p, " m=0x");
-        p = mtk_append_hex(p, mode, 2);
+        uint8_t cmd_buf[4] = { 0x05u, 0x01u, 0x00u, TCM_REPORT_TOUCH };
+        MtkSpiXfer(ext, cmd_buf, NULL, 4);
+        for (int w = 0; w < 20 && !SynaIrqAsserted(ext); w++) sleep_ms(5);
+        zero_mem(resp, sizeof(resp));
+        code = 0; rlen = 0;
+        if (SynaIrqAsserted(ext)) {
+            SynaReadMessage(ext, &code, resp, sizeof(resp), &rlen);
+        }
+        char b[80], *p = b;
+        p = mtk_append_str(p, "syna: en1 c=0x"); p = mtk_append_hex(p, code, 2);
+        p = mtk_append_str(p, " l=0x"); p = mtk_append_hex(p, rlen, 2);
+        p = mtk_append_str(p, " irq="); p = mtk_append_hex(p, SynaIrqAsserted(ext) ? 1 : 0, 1);
+        p = mtk_append_str(p, " m=0x"); p = mtk_append_hex(p, mode, 2);
         p = mtk_append_str(p, "\r\n");
         mtk_klog(b);
     }
@@ -724,6 +730,17 @@ static VOID SynaWorkerThread(PVOID Context)
         uint16_t plen = 0;
         if (!SynaReadMessage(ext, &code, payload, sizeof(payload), &plen)) {
             continue;
+        }
+        static uint32_t dbg_ev = 0;
+        if (dbg_ev < 4) {
+            dbg_ev++;
+            char b[96], *p = b;
+            p = mtk_append_str(p, "syna: ev c=0x"); p = mtk_append_hex(p, code, 2);
+            p = mtk_append_str(p, " l=0x"); p = mtk_append_hex(p, plen, 2);
+            p = mtk_append_str(p, " d=");
+            for (int k = 0; k < 8 && k < plen; k++) p = mtk_append_hex(p, payload[k], 2);
+            p = mtk_append_str(p, "\r\n");
+            mtk_klog(b);
         }
         if (code != TCM_REPORT_TOUCH) {
             continue;
