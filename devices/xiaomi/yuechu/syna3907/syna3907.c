@@ -503,8 +503,10 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
         }
     }
 
-    /* Keep verified Mode 1 (CPHA = 0x100) which cleanly read A5 10 1C 00 ("S3907") */
-    ext->SpiCmdFlags = SPI_CMD_CPHA;
+    /* Switch to Mode 3 (CPOL | CPHA = 0x300) cleanly right after boot IDENTIFY,
+     * send CMD_ENABLE_REPORT (0x05, 0x11) with NO prior error-inducing probe cmds
+     * and NO SPI_CMD_RST glitch between TX and RX. */
+    ext->SpiCmdFlags = SPI_CMD_CPOL | SPI_CMD_CPHA;
     sleep_ms(10);
 
     /* Drain any leftover boot/pending reports */
@@ -513,7 +515,6 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
         sleep_ms(5);
     }
 
-    /* Try enabling REPORT_TOUCH (0x11) in Mode 1 without SPI_CMD_RST glitch */
     {
         uint8_t cmd_buf[4] = { 0x05u, 0x01u, 0x00u, TCM_REPORT_TOUCH };
         MtkSpiXfer(ext, cmd_buf, NULL, 4);
@@ -524,7 +525,7 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
             SynaReadMessage(ext, &code, resp, sizeof(resp), &rlen);
         }
         char b[80], *p = b;
-        p = mtk_append_str(p, "syna: en1 c=0x"); p = mtk_append_hex(p, code, 2);
+        p = mtk_append_str(p, "syna: en3 c=0x"); p = mtk_append_hex(p, code, 2);
         p = mtk_append_str(p, " l=0x"); p = mtk_append_hex(p, rlen, 2);
         p = mtk_append_str(p, " irq="); p = mtk_append_hex(p, SynaIrqAsserted(ext) ? 1 : 0, 1);
         p = mtk_append_str(p, " m=0x"); p = mtk_append_hex(p, mode, 2);
