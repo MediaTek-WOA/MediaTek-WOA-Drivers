@@ -25,6 +25,9 @@ mt6895: $(OUTDIR)/mtkufs.sys $(OUTDIR)/mtkkeys.sys
 yuechu: $(OUTDIR)/syna3907.sys $(OUTDIR)/mtkbat.sys
 rubens: $(OUTDIR)/rubens/mtkbat.sys $(OUTDIR)/rubens/mtkkeys.sys
 
+# Opt-in KMDF target, with its own WDK compiler and linker settings.
+include devices/xiaomi/rothko/goodix/windows/rothkotouch.mk
+
 $(OUTDIR):
 	mkdir -p $(OUTDIR)
 

@@ -49,6 +49,7 @@ devices/
 | `devices/xiaomi/rubens` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375, Redmi K50) | Texas Instruments / MediaTek | Redmi K50 实机验证通过；实时电量 + MT6375 完整 5V OTG 升压补偿与关 WDT |
 | `devices/xiaomi/rubens` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons (Redmi K50) | MediaTek | Redmi K50 实机验证通过（KPD=音量下，MT6363=音量上/电源键） |
 | `common/tools` | `ACPI\PNP0D10` | `patch_mtk_usbxhci.py` | MediaTek xHCI 周期端点（`EP_BPKTS`）自动补丁工具 | MediaTek / Community | Redmi K50（MT6895）实机验证通过；解决微软原生 ARM64 `USBXHCI.SYS` 键鼠无输入与热插拔问题 |
+| `devices/xiaomi/rothko` | `ACPI\ROTH0001` | `rothkotouch.sys` | Redmi K70 Ultra Goodix GT9916 HID 触摸屏 | Goodix | 驱动与 WinPE 诊断已加入；主机回环测试通过，待实机验证 |
 
 ## 编译
 

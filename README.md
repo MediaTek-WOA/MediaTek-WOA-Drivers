@@ -49,6 +49,7 @@ devices/
 | `devices/xiaomi/rubens` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375, Redmi K50) | Texas Instruments / MediaTek | Verified on Redmi K50; live battery % + 5V OTG boost (full compensation, WDT off) |
 | `devices/xiaomi/rubens` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons (Redmi K50) | MediaTek | Verified on Redmi K50 (KPD=VolDown, MT6363=VolUp/Power) |
 | `common/tools` | `ACPI\PNP0D10` | `patch_mtk_usbxhci.py` | MediaTek xHCI Periodic Endpoint (`EP_BPKTS`) Patcher | MediaTek / Community | Verified on Redmi K50 (MT6895); fixes USB keyboard, mouse & hotplug on inbox ARM64 `USBXHCI.SYS` |
+| `devices/xiaomi/rothko` | `ACPI\ROTH0001` | `rothkotouch.sys` | Redmi K70 Ultra Goodix GT9916 HID Touchscreen | Goodix | Driver and WinPE diagnostics added; host loopback test passed, pending hardware verification |
 
 ## Building
 
