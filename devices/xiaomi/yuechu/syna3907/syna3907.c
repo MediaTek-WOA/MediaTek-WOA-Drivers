@@ -514,6 +514,19 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
         sleep_ms(5);
     }
 
+    /* Keep chip clean in Application Mode (0x01) without sending error-inducing probe cmds;
+     * S3907 enables default REPORT_TOUCH (0x11) after boot on many Xiaomi firmwares. */
+    {
+        char b[64], *p = b;
+        p = mtk_append_str(p, "syna: ready irq=");
+        p = mtk_append_hex(p, SynaIrqAsserted(ext) ? 1 : 0, 1);
+        p = mtk_append_str(p, " m=0x");
+        p = mtk_append_hex(p, mode, 2);
+        p = mtk_append_str(p, "\r\n");
+        mtk_klog(b);
+    }
+    return;
+#if 0
     /* Probe full-duplex RX + TX_ENDIAN + slow clock + S3907 TCM command framing */
     {
         const uint8_t id3[3] = { TCM_CMD_IDENTIFY, 0x00, 0x00 };
@@ -655,6 +668,7 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
         p = mtk_append_str(p, "\r\n");
         mtk_klog(b);
     }
+#endif
 }
 
 /* ---- Complete Pending HID Read Report ---- */
