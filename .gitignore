@@ -1,4 +1,4 @@
-MT6895/build/
+build/
 *.obj
 *.lib
 *.sys

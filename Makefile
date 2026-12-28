@@ -1,0 +1,57 @@
+# Build Windows 11 ARM64 native kernel drivers (.sys) for MediaTek-WOA
+# Layout:
+#   common/include/   - shared WDM headers
+#   soc/<soc>/        - SoC-shared drivers (e.g. mt6895: mtkufs, mtkkeys)
+#   devices/<vendor>/<device>/ - device-specific drivers (e.g. xiaomi/yuechu: syna3907, mtkbat)
+
+CC      := clang
+LD      := lld-link
+LIBDIR  ?= /home/mytiantian/Mu-Silicium-backups/windrv-tools/libs
+OUTDIR  := build
+
+CFLAGS  := --target=aarch64-pc-windows-msvc \
+           -std=c11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-microsoft-anon-tag \
+           -ffreestanding -fno-stack-protector -fno-builtin \
+           -mno-red-zone -fms-extensions -fms-compatibility \
+           -Icommon/include
+
+LDFLAGS := /machine:arm64 /subsystem:native,10.00 /osversion:10.00 /driver:wdm \
+           /entry:DriverEntry /nodefaultlib /tsaware:no /fixed:no /dynamicbase \
+           /base:0x140000000 /opt:ref /opt:icf /incremental:no /integritycheck:no
+
+all: mt6895 yuechu
+
+mt6895: $(OUTDIR)/mtkufs.sys $(OUTDIR)/mtkkeys.sys
+yuechu: $(OUTDIR)/syna3907.sys $(OUTDIR)/mtkbat.sys
+
+$(OUTDIR):
+	mkdir -p $(OUTDIR)
+
+$(OUTDIR)/mtkufs.obj: soc/mt6895/mtkufs/mtkufs.c common/include/win_wdm.h | $(OUTDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUTDIR)/mtkufs.sys: $(OUTDIR)/mtkufs.obj
+	$(LD) $(LDFLAGS) $< $(LIBDIR)/storport.lib $(LIBDIR)/ntoskrnl.lib /out:$@
+
+$(OUTDIR)/mtkkeys.obj: soc/mt6895/mtkkeys/mtkkeys.c common/include/win_wdm.h | $(OUTDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUTDIR)/mtkkeys.sys: $(OUTDIR)/mtkkeys.obj
+	$(LD) $(LDFLAGS) $< $(LIBDIR)/hidclass.lib $(LIBDIR)/ntoskrnl.lib /out:$@
+
+$(OUTDIR)/syna3907.obj: devices/xiaomi/yuechu/syna3907/syna3907.c common/include/win_wdm.h | $(OUTDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUTDIR)/syna3907.sys: $(OUTDIR)/syna3907.obj
+	$(LD) $(LDFLAGS) $< $(LIBDIR)/hidclass.lib $(LIBDIR)/ntoskrnl.lib /out:$@
+
+$(OUTDIR)/mtkbat.obj: devices/xiaomi/yuechu/mtkbat/mtkbat.c common/include/win_wdm.h | $(OUTDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUTDIR)/mtkbat.sys: $(OUTDIR)/mtkbat.obj
+	$(LD) $(LDFLAGS) $< $(LIBDIR)/battc.lib $(LIBDIR)/ntoskrnl.lib /out:$@
+
+clean:
+	rm -rf $(OUTDIR)
+
+.PHONY: all mt6895 yuechu clean
