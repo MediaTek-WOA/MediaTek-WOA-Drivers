@@ -514,33 +514,32 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
         sleep_ms(5);
     }
 
-    /* Send CMD_IDENTIFY (0x02) with 4 clean TX variants to crack S3907 MOSI timing/bit-order */
+    /* Probe full-duplex RX + TX_ENDIAN + slow clock + S3907 TCM command framing */
     {
         const uint8_t id3[3] = { TCM_CMD_IDENTIFY, 0x00, 0x00 };
-        const uint8_t id4[4] = { TCM_CMD_IDENTIFY, 0x00, 0x00, 0x00 };
+        const uint8_t id_be[3] = { 0x00, 0x00, TCM_CMD_IDENTIFY };
         const struct {
-            const char *tag;
-            uint32_t    tx_mode;   /* full flags incl. TXMSBF/RXMSBF */
+            const char    *tag;
+            uint32_t       tx_mode;
             const uint8_t *buf;
-            uint32_t    len;
-            uint32_t    cfg0;
+            uint32_t       len;
+            uint32_t       cfg2;
         } tests[4] = {
-            { "tx4",  SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA, id4, 4, (4u << 16) | 4u },
-            { "lsbt", SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA,                  id3, 3, (4u << 16) | 4u },
-            { "smp",  SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA | SPI_CMD_SAMPLE_SEL, id3, 3, (4u << 16) | 4u },
-            { "dly",  SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA, id3, 3, (16u << 16) | 16u },
+            { "txe",  SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA | (1u << 14), id3,   3, (2u << 16) | 2u },
+            { "swp",  SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA,              id_be, 3, (2u << 16) | 2u },
+            { "slw",  SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_CPOL | SPI_CMD_CPHA,              id3,   3, (12u << 16) | 12u },
+            { "m0tx", SPI_CMD_TXMSBF | SPI_CMD_RXMSBF,                                            id3,   3, (2u << 16) | 2u },
         };
 
         for (int t = 0; t < 4; t++) {
             uint8_t hdr[4] = {0, 0, 0, 0};
             uint8_t ir = 0;
-            uint32_t saved_cfg0 = (4u << 16) | 4u;
-            mmio_write32(ext->SpiBase, SPI_CFG0_REG, tests[t].cfg0);
-            ext->SpiCmdFlags = (tests[t].tx_mode & ~(SPI_CMD_TXMSBF | SPI_CMD_RXMSBF));
+            uint32_t fdrx = 0;
+            mmio_write32(ext->SpiBase, SPI_CFG2_REG, tests[t].cfg2);
+            ext->SpiCmdFlags = SPI_CMD_CPOL | SPI_CMD_CPHA;
             MtkSpiCsReset(ext);
             sleep_ms(5);
 
-            /* Inline single-shot TX with exact tx_mode bits */
             {
                 volatile void *base = ext->SpiBase;
                 uint32_t cfg1 = ((tests[t].len - 1u) << 16) | 2u;
@@ -551,22 +550,23 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
                 mmio_write32(base, SPI_CMD_REG, tests[t].tx_mode | SPI_CMD_ACT);
                 uint32_t to = 5000;
                 while (to-- && !(mmio_read32(base, SPI_STATUS0_REG) & 0x3u)) KeStallExecutionProcessor(2);
-                (void)mmio_read32(base, SPI_RX_DATA_REG);
+                fdrx = mmio_read32(base, SPI_RX_DATA_REG);
                 MtkSpiCsReset(ext);
             }
             for (int w = 0; w < 20; w++) {
                 sleep_ms(5);
                 if (SynaIrqAsserted(ext)) { ir = 1; break; }
             }
+            mmio_write32(ext->SpiBase, SPI_CFG2_REG, (2u << 16) | 2u);
             MtkSpiXfer(ext, NULL, hdr, 4);
             MtkSpiCsReset(ext);
-            mmio_write32(ext->SpiBase, SPI_CFG0_REG, saved_cfg0);
 
             {
                 char b[96], *p = b;
                 p = mtk_append_str(p, "syna: "); p = mtk_append_str(p, tests[t].tag);
-                p = mtk_append_str(p, " irq="); p = mtk_append_hex(p, ir, 1);
-                p = mtk_append_str(p, " hdr=");
+                p = mtk_append_str(p, " f="); p = mtk_append_hex(p, fdrx, 6);
+                p = mtk_append_str(p, " i="); p = mtk_append_hex(p, ir, 1);
+                p = mtk_append_str(p, " h=");
                 p = mtk_append_hex(p, hdr[0], 2); p = mtk_append_hex(p, hdr[1], 2);
                 p = mtk_append_hex(p, hdr[2], 2); p = mtk_append_hex(p, hdr[3], 2);
                 p = mtk_append_str(p, "\r\n");
