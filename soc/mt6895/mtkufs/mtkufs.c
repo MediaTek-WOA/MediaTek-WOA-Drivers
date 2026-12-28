@@ -540,8 +540,8 @@ static ULONG MtkUfsFindAdapter(
         mtk_klog(b);
     }
 
-    ConfigInfo->MaximumTransferLength       = UFS_BOUNCE_SIZE;
-    ConfigInfo->NumberOfPhysicalBreaks      = 0; /* Isolate multi-seg 0x50 while logging SGL stats */
+    ConfigInfo->MaximumTransferLength       = 4096; /* Guarantee 1-page single-segment SGL (verified zero-0x50 & EFI PART) */
+    ConfigInfo->NumberOfPhysicalBreaks      = 0;
     ConfigInfo->AlignmentMask               = 3; /* 4-byte aligned */
     ConfigInfo->NumberOfBuses               = 1;
     ConfigInfo->MaximumNumberOfTargets      = 1;
