@@ -9,6 +9,8 @@
 #include "yu_trace.h"
 #include "yu_cow.h"
 #include "yu_gpt.h"
+#include "yu_gpt_compat_lun2.h"
+#include "yu_lun2_gpt_guard.h"
 
 #define YU_MMIO_BASE 0x11270000u
 #define YU_MMIO_SIZE 0x2300u
@@ -811,7 +813,21 @@ static BOOLEAN start_io(PVOID extension,PSCSI_REQUEST_BLOCK srb)
         else { complete(a,srb,SRB_STATUS_INVALID_REQUEST); return TRUE; }
     }
     view=&a->lunView[srb->Lun];
-    /* LUN2: original media path, without GPT discovery or RAM overlay. */
+    /* LUN2: original media path with targeted GPT corruption write guard.
+     * Normal partition creation/resizing is allowed as long as LBA1/LBA2 and
+     * backup header/entry0 keep a valid standard layout preserving misc.
+     * Invalid GPT writes silently succeed (matching yuechu) so Windows
+     * 24H2/25H2 partmgr.sys does not mark the disk read-only or offline. */
+    if(!flush && srb->Lun==2) {
+        YU_RW l2rw={0};
+        if(decode_rw(srb->Cdb,srb->CdbLength,&l2rw)==1 && l2rw.write) {
+            ULONGLONG l2Last=view->geometryReady ? view->lastLba : 0ULL;
+            if(!yu_lun2_gpt_write_allow((const UCHAR *)srb->DataBuffer,srb->DataTransferLength,
+                                        l2rw.lba,l2rw.blocks,4096u,l2Last)) {
+                complete_good(a,srb,srb->DataTransferLength); return TRUE;
+            }
+        }
+    }
     decoded=(flush || srb->Lun==2)?0:decode_rw(srb->Cdb,srb->CdbLength,&rw);
     if(decoded<0) { complete_sense(a,srb,5,0x24,0); return TRUE; }
     if(decoded==1) {
@@ -939,14 +955,18 @@ static BOOLEAN interrupt(PVOID extension)
             if((srb->SrbFlags&SRB_FLAGS_DATA_IN) && length) {
                 YU_RW rw={0};
                 YU_LUN_VIEW *view=&a->lunView[srb->Lun];
-                if(srb->Lun!=2)
-                    (void)record_capacity(a,srb->Lun,srb->Cdb,srb->CdbLength,a->dma+YU_DATA_OFFSET,length);
+                (void)record_capacity(a,srb->Lun,srb->Cdb,srb->CdbLength,a->dma+YU_DATA_OFFSET,length);
                 if(srb->Lun!=2 && decode_rw(srb->Cdb,srb->CdbLength,&rw)==1 && !rw.write && view->geometryReady &&
                    rw.lba<=view->lastLba && length<=((ULONGLONG)rw.blocks*view->blockBytes)) {
                     ULONGLONG offset=rw.lba*view->blockBytes;
                     yu_cow_merge(&a->cow,srb->Lun,offset,a->dma+YU_DATA_OFFSET,length);
                     yu_gpt_patch_read(&view->gpt,offset,a->dma+YU_DATA_OFFSET,length);
                 }
+                /* The observed LUN2 GPT heads use a misplaced primary array
+                 * pointer and a padded-buffer CRC. Normalize only matching
+                 * returned header bytes; all physical writes stay direct. */
+                if(srb->Lun==2 && decode_rw(srb->Cdb,srb->CdbLength,&rw)==1 && !rw.write)
+                    yu_gpt_compat_lun2(a->dma+YU_DATA_OFFSET,length,rw.lba,4096u);
                 StorPortMoveMemory(srb->DataBuffer,a->dma+YU_DATA_OFFSET,length);
             }
             srb->DataTransferLength=length;
