@@ -16,12 +16,16 @@ common/
 └── tools/sign_pe.py             # 纯 Linux Authenticode PE 签名工具
 
 soc/
+├── mt6789/
+│   └── mtkufs/                  # yunluo Storport 迷你端口
 └── mt6895/                      # MT6895 平台通用（yuechu、pearl 等复用）
     ├── mtkufs/                  # UFSHCI 3.1 Storport 迷你端口（仅暴露 LUN 2 + GPT 防写）
     └── mtkkeys/                 # MT6363 SPMI / KPD 电源与音量键 HID 迷你端口
 
 devices/
 └── xiaomi/
+    ├── yunluo/                  # Redmi Pad
+    │   └── nt36523/             # Novatek GPIO SPI 触摸屏
     └── yuechu/                  # Xiaomi Civi 3 设备特有外设
         ├── syna3907/            # Synaptics S3907 SPI2 TCM 触摸屏 HID 迷你端口
         └── mtkbat/              # TI BQ28Z610 电量计 + MT6375 充电/OTG
@@ -31,12 +35,16 @@ devices/
 
 | 层级 | ACPI ID | 驱动文件 | 设备名称 | 供应商 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| `soc/mt6789` | `ACPI\MTK0F01` | `yunluo_ufs.sys` | Redmi Pad UFS | MediaTek | r9（0.9.0.0）源码。LUN2 直通读写，LUN0/1 写入仅保存在内存中 |
+| `devices/xiaomi/yunluo` | `ACPI\YUNT0001` | `yunluo_touch_hid.sys` | NT36523 HID 触摸屏 | Novatek | v1.0.0.0 此前已在 WinPE 实机验证 |
 | `soc/mt6895` | `ACPI\MTKU0001` | `mtkufs.sys` | MediaTek MT6895 UFS 3.1 Host Controller | MediaTek | 已启动；已枚举真实型号与 256 GB（`SAMSUNG KLUEG8UHGC-B0E1`）；单段 DMA 已验证 |
 | `soc/mt6895` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons | MediaTek | 正常可用（电源/音量键实机验证通过） |
 | `devices/xiaomi/yuechu` | `ACPI\SYNA3907` | `syna3907.sys` | Synaptics S3907 SPI Touchscreen | Synaptics | 已启动；SPI2 TCM Mode 3 通信已打通；触摸上报调试中 |
 | `devices/xiaomi/yuechu` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375) | Texas Instruments / MediaTek | 已启动；实时电量百分比正常显示 |
 
 ## 编译
+
+yunluo 源码使用 ARM64 WDK 26100 单独构建。触控依赖 KMDF 1.15，需自行提供由 yunluo L83 固件生成、定义了 `kNvtFw01` 的 `nt36523_fw01.h`。
 
 在 Linux 上使用 `clang` + `lld-link` 及 ARM64 导入库（`ntoskrnl.lib`、`storport.lib`、`hidclass.lib`、`battc.lib`）交叉编译：
 

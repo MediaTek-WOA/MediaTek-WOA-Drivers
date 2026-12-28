@@ -1,0 +1,60 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Paired with the optional UEFI ACPI YUNT0001 node; ARM64 Windows 10 19041+.
+[Version]
+Signature="$WINDOWS NT$"
+Class=HIDClass
+ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider=%Provider%
+DriverVer=10/30/2026,1.0.0.0
+CatalogFile=yunluo_touch_hid.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...19041
+[Models.NTarm64.10.0...19041]
+%Description%=Touch,ACPI\YUNT0001
+
+[DestinationDirs]
+Touch.Copy=12
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+yunluo_touch_hid.sys=1
+
+[Touch.NT]
+CopyFiles=Touch.Copy
+Include=mshidkmdf.inf
+Needs=MSHIDKMDf.NT
+[Touch.Copy]
+yunluo_touch_hid.sys
+[Touch.NT.HW]
+Include=mshidkmdf.inf
+Needs=MsHidKmdf.NT.HW
+AddReg=Touch.Hardware
+[Touch.Hardware]
+HKR,,"UpperFilters",0x00010000,"mshidkmdf"
+HKR,,"TouchRotation",0x00010001,0
+[Touch.NT.Services]
+AddService=yunluo_touch_hid,0x00000002,Touch.Service
+AddService=mshidkmdf,0,Touch.HidFilterService
+[Touch.Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\yunluo_touch_hid.sys
+[Touch.HidFilterService]
+DisplayName="Microsoft HID to KMDF pass-through"
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\mshidkmdf.sys
+[Touch.NT.Wdf]
+KmdfService=yunluo_touch_hid,Touch.Wdf
+[Touch.Wdf]
+KmdfLibraryVersion=1.15
+
+[Strings]
+Provider="yunluo local touch"
+Description="yunluo NT36523 HID Touchscreen"
+Disk="yunluo touch test package"

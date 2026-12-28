@@ -1,0 +1,40 @@
+[Version]
+Signature="$Windows NT$"
+Class=SCSIAdapter
+ClassGuid={4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=11/14/2026,0.9.0.0
+CatalogFile=yunluo_ufs.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...19041
+[Models.NTarm64.10.0...19041]
+%Description%=Install,ACPI\MTK0F01
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%DiskName%,,,
+[SourceDisksFiles]
+yunluo_ufs.sys=1
+[Install.NT]
+CopyFiles=DriverCopy
+[DriverCopy]
+yunluo_ufs.sys
+[Install.NT.Services]
+AddService=yunluo_ufs,0x00000002,DriverService
+[DriverService]
+DisplayName=%Description%
+ServiceType=1
+StartType=0
+ErrorControl=1
+LoadOrderGroup="SCSI Miniport"
+ServiceBinary=%13%\yunluo_ufs.sys
+AddReg=StorportSettings
+[StorportSettings]
+HKR,"Parameters","BusType",0x00010001,0x00000013
+HKR,"Parameters","IoTimeoutValue",0x00010001,30
+[Strings]
+Provider="yunluo local development"
+Description="yunluo MT6789 UFS - LUN0/1 RAM write protection"
+DiskName="yunluo UFS RAM write protection"

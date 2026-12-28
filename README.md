@@ -16,12 +16,16 @@ common/
 └── tools/sign_pe.py             # Pure-Linux Authenticode PE signer
 
 soc/
+├── mt6789/
+│   └── mtkufs/                  # yunluo Storport miniport
 └── mt6895/                      # Shared across MT6895 devices (yuechu, pearl, ...)
     ├── mtkufs/                  # UFSHCI 3.1 Storport miniport (LUN 2 only + GPT write guard)
     └── mtkkeys/                 # MT6363 SPMI / KPD Power & Volume buttons HID miniport
 
 devices/
 └── xiaomi/
+    ├── yunluo/                  # Redmi Pad
+    │   └── nt36523/             # Novatek GPIO SPI touchscreen
     └── yuechu/                  # Xiaomi Civi 3 specific peripherals
         ├── syna3907/            # Synaptics S3907 SPI2 TCM touchscreen HID miniport
         └── mtkbat/              # TI BQ28Z610 fuel gauge + MT6375 charger/OTG
@@ -31,12 +35,16 @@ devices/
 
 | Scope | ACPI ID | Driver | Device Description | Vendor | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| `soc/mt6789` | `ACPI\MTK0F01` | `yunluo_ufs.sys` | Redmi Pad UFS | MediaTek | r9 (0.9.0.0) source. LUN2 uses direct I/O. Writes to LUN0/1 are volatile. |
+| `devices/xiaomi/yunluo` | `ACPI\YUNT0001` | `yunluo_touch_hid.sys` | NT36523 HID touchscreen | Novatek | v1.0.0.0 previously verified in WinPE |
 | `soc/mt6895` | `ACPI\MTKU0001` | `mtkufs.sys` | MediaTek MT6895 UFS 3.1 Host Controller | MediaTek | Started; real model & 256 GB enumerated (`SAMSUNG KLUEG8UHGC-B0E1`); single-segment DMA verified |
 | `soc/mt6895` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons | MediaTek | Working (Power / Volume keys verified on hardware) |
 | `devices/xiaomi/yuechu` | `ACPI\SYNA3907` | `syna3907.sys` | Synaptics S3907 SPI Touchscreen | Synaptics | Started; SPI2 TCM Mode 3 communication verified; touch report WIP |
 | `devices/xiaomi/yuechu` | `ACPI\MTKB6375` | `mtkbat.sys` | TI BQ28Z610 Fuel Gauge Battery (MT6375) | Texas Instruments / MediaTek | Started; live battery % working |
 
 ## Building
+
+The yunluo sources use the ARM64 WDK 26100 separately from the Makefile targets below. Touch requires KMDF 1.15 and an external `nt36523_fw01.h` defining `kNvtFw01` from the yunluo L83 firmware.
 
 Drivers are cross-compiled on Linux using `clang` + `lld-link` and ARM64 import libraries (`ntoskrnl.lib`, `storport.lib`, `hidclass.lib`, `battc.lib`):
 
