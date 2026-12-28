@@ -378,6 +378,9 @@ static volatile uint32_t g_ufs_sgl_maxl  = 0;
 static volatile uint32_t g_ufs_r_ok      = 0;
 static volatile uint32_t g_ufs_lba1_lo   = 0;
 static volatile uint32_t g_ufs_lba1_hi   = 0;
+static volatile uint32_t g_ufs_sgl_l0    = 0;
+static volatile uint32_t g_ufs_sgl_l1    = 0;
+static volatile uint32_t g_ufs_map_fail  = 0;
 static char              g_ufs_model[25] = {0};
 
 static VOID MtkUfsDbgLogThread(PVOID Context)
@@ -394,7 +397,10 @@ static VOID MtkUfsDbgLogThread(PVOID Context)
         p = mtk_append_str(p, " mx="); p = mtk_append_hex(p, g_ufs_sgl_maxn, 2);
         p = mtk_append_str(p, " ml="); p = mtk_append_hex(p, g_ufs_sgl_maxl, 4);
         p = mtk_append_str(p, " sf="); p = mtk_append_hex(p, g_ufs_sgl_fail, 2);
+        p = mtk_append_str(p, " mf="); p = mtk_append_hex(p, g_ufs_map_fail, 2);
         p = mtk_append_str(p, " ok="); p = mtk_append_hex(p, g_ufs_r_ok, 2);
+        p = mtk_append_str(p, " l0="); p = mtk_append_hex(p, g_ufs_sgl_l0, 4);
+        p = mtk_append_str(p, " l1="); p = mtk_append_hex(p, g_ufs_sgl_l1, 4);
         p = mtk_append_str(p, " oc="); p = mtk_append_hex(p, g_ufs_last_ocs, 2);
         p = mtk_append_str(p, " ss="); p = mtk_append_hex(p, g_ufs_last_scsi, 2);
         if (g_ufs_lba1_lo || g_ufs_lba1_hi) {
@@ -535,7 +541,7 @@ static ULONG MtkUfsFindAdapter(
     }
 
     ConfigInfo->MaximumTransferLength       = UFS_BOUNCE_SIZE;
-    ConfigInfo->NumberOfPhysicalBreaks      = UFS_MAX_BOUNCE_SEGS;
+    ConfigInfo->NumberOfPhysicalBreaks      = 0; /* Isolate multi-seg 0x50 while logging SGL stats */
     ConfigInfo->AlignmentMask               = 3; /* 4-byte aligned */
     ConfigInfo->NumberOfBuses               = 1;
     ConfigInfo->MaximumNumberOfTargets      = 1;
@@ -794,23 +800,24 @@ static BOOLEAN MtkUfsBuildIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         {
             PSTOR_SCATTER_GATHER_LIST sgl = StorPortGetScatterGatherList(HwDeviceExtension, Srb);
             srbExt->Sgl = sgl;
-            if (sgl && sgl->NumberOfElements > 0 && sgl->NumberOfElements <= UFS_MAX_BOUNCE_SEGS) {
-                ULONG total = 0;
-                BOOLEAN ok = TRUE;
-                for (ULONG i = 0; i < sgl->NumberOfElements; i++) {
-                    ULONG len = sgl->List[i].Length;
-                    if (len == 0 || total + len > UFS_BOUNCE_SIZE) { ok = FALSE; break; }
-                    PVOID va = MmMapIoSpace(sgl->List[i].PhysicalAddress, len, MmCached);
-                    if (!va) { ok = FALSE; break; }
-                    srbExt->MappedVa[i] = va;
-                    srbExt->MappedLen[i] = len;
-                    srbExt->SegCount++;
-                    total += len;
+            if (sgl && sgl->NumberOfElements > 0) {
+                g_ufs_sgl_l0 = sgl->List[0].Length;
+                if (sgl->NumberOfElements > 1) {
+                    g_ufs_sgl_l1 = sgl->List[1].Length;
                 }
-                if (ok && total >= Srb->DataTransferLength) {
-                    srbExt->TotalLen = total;
-                } else {
-                    MtkUfsReleaseMappedVa(Srb);
+            }
+            if (sgl && sgl->NumberOfElements == 1) {
+                ULONG len = sgl->List[0].Length;
+                if (len > 0 && len <= UFS_BOUNCE_SIZE && len >= Srb->DataTransferLength) {
+                    PVOID va = MmMapIoSpace(sgl->List[0].PhysicalAddress, len, MmCached);
+                    if (va) {
+                        srbExt->MappedVa[0] = va;
+                        srbExt->MappedLen[0] = len;
+                        srbExt->SegCount = 1;
+                        srbExt->TotalLen = len;
+                    } else {
+                        g_ufs_map_fail++;
+                    }
                 }
             }
         }
