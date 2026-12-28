@@ -373,6 +373,8 @@ static VOID MtkUfsDbgLogThread(PVOID Context)
         p = mtk_append_str(p, " rc="); p = mtk_append_hex(p, g_ufs_r_cnt, 2);
         p = mtk_append_str(p, " sn="); p = mtk_append_hex(p, g_ufs_sgl_n, 2);
         p = mtk_append_str(p, " sl="); p = mtk_append_hex(p, g_ufs_sgl_len, 4);
+        p = mtk_append_str(p, " oc="); p = mtk_append_hex(p, g_ufs_last_ocs, 2);
+        p = mtk_append_str(p, " ss="); p = mtk_append_hex(p, g_ufs_last_scsi, 2);
         p = mtk_append_str(p, " sp=");
         p = mtk_append_hex(p, (uint32_t)(g_ufs_sgl_pa >> 32), 2);
         p = mtk_append_hex(p, (uint32_t)(g_ufs_sgl_pa & 0xFFFFFFFFu), 8);
@@ -718,7 +720,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     g_ufs_start_cnt++;
     g_ufs_last_op = Srb->Cdb[0];
 
-    /* Diagnostic: log SGL for READ(10/16) without submitting DMA yet */
+    /* Diagnostic: only submit the very first READ(10/16) to real UFS hardware */
     if (Srb->Cdb[0] == 0x28u || Srb->Cdb[0] == 0x88u) {
         MTKUFS_SRB_EXT *srbExt = (MTKUFS_SRB_EXT *)Srb->SrbExtension;
         PSTOR_SCATTER_GATHER_LIST sgl = srbExt ? srbExt->Sgl : NULL;
@@ -730,10 +732,12 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         } else {
             g_ufs_sgl_n = 0xEE;
         }
-        Srb->ScsiStatus = SCSISTAT_GOOD;
-        Srb->SrbStatus  = SRB_STATUS_ERROR;
-        StorPortNotification(RequestComplete, ext, Srb);
-        return TRUE;
+        if (g_ufs_r_cnt > 1) {
+            Srb->ScsiStatus = SCSISTAT_GOOD;
+            Srb->SrbStatus  = SRB_STATUS_ERROR;
+            StorPortNotification(RequestComplete, ext, Srb);
+            return TRUE;
+        }
     }
 
     /* Handle REPORT LUNS (0xA0) locally so Windows only ever sees mapped LUN 2 as LUN 0 */
