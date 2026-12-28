@@ -356,9 +356,12 @@ static volatile uint32_t g_ufs_sgl_fail  = 0;
 static volatile uint32_t g_ufs_last_st   = 0xFF;
 static volatile uint64_t g_ufs_blocks    = 0;
 static volatile uint32_t g_ufs_r_cnt     = 0;
+static volatile uint32_t g_ufs_busy_cnt  = 0;
 static volatile uint32_t g_ufs_sgl_n     = 0xFF;
+static volatile uint32_t g_ufs_sgl_maxn  = 0;
 static volatile uint64_t g_ufs_sgl_pa    = 0;
 static volatile uint32_t g_ufs_sgl_len   = 0;
+static volatile uint32_t g_ufs_sgl_maxl  = 0;
 static char              g_ufs_model[25] = {0};
 
 static VOID MtkUfsDbgLogThread(PVOID Context)
@@ -371,13 +374,11 @@ static VOID MtkUfsDbgLogThread(PVOID Context)
         p = mtk_append_str(p, "ufs: sc="); p = mtk_append_hex(p, g_ufs_start_cnt, 2);
         p = mtk_append_str(p, " iq="); p = mtk_append_hex(p, g_ufs_irq_cnt, 2);
         p = mtk_append_str(p, " rc="); p = mtk_append_hex(p, g_ufs_r_cnt, 2);
-        p = mtk_append_str(p, " sn="); p = mtk_append_hex(p, g_ufs_sgl_n, 2);
-        p = mtk_append_str(p, " sl="); p = mtk_append_hex(p, g_ufs_sgl_len, 4);
+        p = mtk_append_str(p, " bc="); p = mtk_append_hex(p, g_ufs_busy_cnt, 2);
+        p = mtk_append_str(p, " mx="); p = mtk_append_hex(p, g_ufs_sgl_maxn, 2);
+        p = mtk_append_str(p, " ml="); p = mtk_append_hex(p, g_ufs_sgl_maxl, 4);
         p = mtk_append_str(p, " oc="); p = mtk_append_hex(p, g_ufs_last_ocs, 2);
         p = mtk_append_str(p, " ss="); p = mtk_append_hex(p, g_ufs_last_scsi, 2);
-        p = mtk_append_str(p, " sp=");
-        p = mtk_append_hex(p, (uint32_t)(g_ufs_sgl_pa >> 32), 2);
-        p = mtk_append_hex(p, (uint32_t)(g_ufs_sgl_pa & 0xFFFFFFFFu), 8);
         p = mtk_append_str(p, " blks=0x");
         p = mtk_append_hex(p, (uint32_t)(g_ufs_blocks >> 32), 2);
         p = mtk_append_hex(p, (uint32_t)(g_ufs_blocks & 0xFFFFFFFFu), 8);
@@ -720,7 +721,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     g_ufs_start_cnt++;
     g_ufs_last_op = Srb->Cdb[0];
 
-    /* Diagnostic: only submit the very first READ(10/16) to real UFS hardware */
+    /* Diagnostic: cap real READ(10/16) at 4 requests and record max SGL count/length */
     if (Srb->Cdb[0] == 0x28u || Srb->Cdb[0] == 0x88u) {
         MTKUFS_SRB_EXT *srbExt = (MTKUFS_SRB_EXT *)Srb->SrbExtension;
         PSTOR_SCATTER_GATHER_LIST sgl = srbExt ? srbExt->Sgl : NULL;
@@ -729,10 +730,12 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             g_ufs_sgl_n   = sgl->NumberOfElements;
             g_ufs_sgl_pa  = (sgl->NumberOfElements > 0) ? (uint64_t)sgl->List[0].PhysicalAddress.QuadPart : 0;
             g_ufs_sgl_len = (sgl->NumberOfElements > 0) ? sgl->List[0].Length : 0;
+            if (sgl->NumberOfElements > g_ufs_sgl_maxn) g_ufs_sgl_maxn = sgl->NumberOfElements;
+            if (Srb->DataTransferLength > g_ufs_sgl_maxl) g_ufs_sgl_maxl = Srb->DataTransferLength;
         } else {
             g_ufs_sgl_n = 0xEE;
         }
-        if (g_ufs_r_cnt > 16) {
+        if (g_ufs_r_cnt > 4) {
             Srb->ScsiStatus = SCSISTAT_GOOD;
             Srb->SrbStatus  = SRB_STATUS_ERROR;
             StorPortNotification(RequestComplete, ext, Srb);
@@ -792,6 +795,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     }
 
     if (ext->ActiveSrb != NULL) {
+        g_ufs_busy_cnt++;
         Srb->SrbStatus = SRB_STATUS_BUSY;
         StorPortNotification(RequestComplete, ext, Srb);
         return TRUE;
