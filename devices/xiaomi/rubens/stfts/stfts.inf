@@ -1,0 +1,45 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %MfgName%
+DriverVer   = 12/29/2026,1.0.0.0
+CatalogFile = stfts.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+stfts.sys = 1
+
+[Manufacturer]
+%MfgName% = STFTS, NTARM64
+
+[STFTS.NTARM64]
+%DeviceDesc% = StFts_Install, ACPI\STFT0001
+%DeviceDesc% = StFts_Install, ACPI\VEN_STFT&DEV_0001
+
+[StFts_Install.NT]
+CopyFiles = StFts_CopyFiles
+
+[StFts_CopyFiles]
+stfts.sys
+
+[StFts_Install.NT.Services]
+AddService = stfts, 0x00000002, StFts_Service_Inst
+
+[StFts_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\stfts.sys
+
+[Strings]
+MfgName     = "STMicroelectronics"
+DiskName    = "Redmi K50 ST FingerTip S Touch Driver Disk"
+DeviceDesc  = "STMicroelectronics FingerTip S SPI Touchscreen"
+ServiceDesc = "ST FingerTip S SPI2 HID Multi-Touch Miniport"
