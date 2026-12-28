@@ -57,6 +57,8 @@ devices/
 
 The yunluo sources use the ARM64 WDK 26100 separately from the Makefile targets below. Touch requires KMDF 1.15 and an external `nt36523_fw01.h` defining `kNvtFw01` from the yunluo L83 firmware.
 
+> **Warning (KMDF / Error 39 / 487):** Do **not** link KMDF drivers (e.g. `yunluo_touch_hid.sys`) with LLVM `lld-link` 18/20. WDK `wdfdriverentry.lib` (`stub.obj`) contains `.impcall` (`Imp_Call_V1`) metadata that older `lld-link` leaves unconsumed in the final `.sys` (with `LoadConfig.DynamicValueRelocTable = 0`), causing Windows to reject the image with **Code 39** / `sc start` **error 487**. Link KMDF `.sys` binaries with Microsoft ARM64 `link.exe` (`Hostx64\arm64\link.exe` from MSVC Build Tools / EWDK) and verify that the final `.sys` has no `.impcall` section.
+
 Drivers are cross-compiled on Linux using `clang` + `lld-link` and ARM64 import libraries (`ntoskrnl.lib`, `storport.lib`, `hidclass.lib`, `battc.lib`):
 
 ```bash

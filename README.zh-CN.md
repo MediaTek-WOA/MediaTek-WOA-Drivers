@@ -57,6 +57,8 @@ devices/
 
 yunluo 源码使用 ARM64 WDK 26100 单独构建。触控依赖 KMDF 1.15，需自行提供由 yunluo L83 固件生成、定义了 `kNvtFw01` 的 `nt36523_fw01.h`。
 
+> **避坑提醒（KMDF / 错误 39 / 487）：** 切勿使用 LLVM `lld-link` 18/20 链接 KMDF 驱动（如 `yunluo_touch_hid.sys`）。WDK 的 `wdfdriverentry.lib`（`stub.obj`）包含 `.impcall`（`Imp_Call_V1`）元数据，旧版 `lld-link` 不会消费该节而会原样带入最终 `.sys`（且 `LoadConfig.DynamicValueRelocTable = 0`），导致 Windows 加载驱动时报错 **Code 39** / `sc start` **487**。请使用微软 ARM64 `link.exe`（MSVC Build Tools / EWDK 中的 `Hostx64\arm64\link.exe`）进行链接，并确认最终 `.sys` 节表中不包含 `.impcall`。
+
 在 Linux 上使用 `clang` + `lld-link` 及 ARM64 导入库（`ntoskrnl.lib`、`storport.lib`、`hidclass.lib`、`battc.lib`）交叉编译：
 
 ```bash
