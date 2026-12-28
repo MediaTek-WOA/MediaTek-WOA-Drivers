@@ -486,7 +486,7 @@ static ULONG MtkUfsFindAdapter(
     }
 
     ConfigInfo->MaximumTransferLength       = 256 * 1024;
-    ConfigInfo->NumberOfPhysicalBreaks      = UFS_MAX_PRDT - 1;
+    ConfigInfo->NumberOfPhysicalBreaks      = 0; /* Keep SGL single-segment (avoids multi-segment 0x50) */
     ConfigInfo->AlignmentMask               = 3; /* 4-byte aligned */
     ConfigInfo->NumberOfBuses               = 1;
     ConfigInfo->MaximumNumberOfTargets      = 1;
