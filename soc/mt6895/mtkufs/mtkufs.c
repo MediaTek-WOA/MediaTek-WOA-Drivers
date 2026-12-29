@@ -540,8 +540,8 @@ static ULONG MtkUfsFindAdapter(
         mtk_klog(b);
     }
 
-    ConfigInfo->MaximumTransferLength       = 4096; /* Guarantee 1-page single-segment SGL (verified zero-0x50 & EFI PART) */
-    ConfigInfo->NumberOfPhysicalBreaks      = 0;
+    ConfigInfo->MaximumTransferLength       = UFS_BOUNCE_SIZE; /* 64KB bounce (16x fewer IRQs) */
+    ConfigInfo->NumberOfPhysicalBreaks      = UFS_MAX_BOUNCE_SEGS; /* up to 16 segments */
     ConfigInfo->AlignmentMask               = 3; /* 4-byte aligned */
     ConfigInfo->NumberOfBuses               = 1;
     ConfigInfo->MaximumNumberOfTargets      = 1;
@@ -751,6 +751,7 @@ static void MtkUfsFinishSrb(MTKUFS_DEV_EXT *ext, PSCSI_REQUEST_BLOCK srb)
             srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else {
             srb->SrbStatus = SRB_STATUS_ERROR;
+            srb->DataTransferLength = 0;
             /* Copy sense data from Response UPIU data segment (starts at byte 32: 2-byte len + sense) */
             uint16_t data_seg_len = ((uint16_t)resp[10] << 8) | resp[11];
             if (data_seg_len >= 2 && srb->SenseInfoBuffer && srb->SenseInfoBufferLength > 0 &&
@@ -792,6 +793,7 @@ static BOOLEAN MtkUfsBuildIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             srbExt->MappedLen[i] = 0;
         }
         if (Srb->Function == SRB_FUNCTION_EXECUTE_SCSI &&
+            Srb->PathId == 0 && Srb->TargetId == 0 && Srb->Lun == 0 &&
             Srb->DataTransferLength > 0 &&
             Srb->DataTransferLength <= UFS_BOUNCE_SIZE &&
             (Srb->SrbFlags & (SRB_FLAGS_DATA_IN | SRB_FLAGS_DATA_OUT)) &&
@@ -806,18 +808,23 @@ static BOOLEAN MtkUfsBuildIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                     g_ufs_sgl_l1 = sgl->List[1].Length;
                 }
             }
-            if (sgl && sgl->NumberOfElements == 1) {
-                ULONG len = sgl->List[0].Length;
-                if (len > 0 && len <= UFS_BOUNCE_SIZE && len >= Srb->DataTransferLength) {
-                    PVOID va = MmMapIoSpace(sgl->List[0].PhysicalAddress, len, MmCached);
-                    if (va) {
-                        srbExt->MappedVa[0] = va;
-                        srbExt->MappedLen[0] = len;
-                        srbExt->SegCount = 1;
-                        srbExt->TotalLen = len;
-                    } else {
-                        g_ufs_map_fail++;
-                    }
+            if (sgl && sgl->NumberOfElements > 0 && sgl->NumberOfElements <= UFS_MAX_BOUNCE_SEGS) {
+                ULONG total = 0;
+                BOOLEAN ok = TRUE;
+                for (ULONG i = 0; i < sgl->NumberOfElements; i++) {
+                    ULONG len = sgl->List[i].Length;
+                    if (len == 0 || total + len > UFS_BOUNCE_SIZE) { ok = FALSE; break; }
+                    PVOID va = MmMapIoSpace(sgl->List[i].PhysicalAddress, len, MmCached);
+                    if (!va) { ok = FALSE; g_ufs_map_fail++; break; }
+                    srbExt->MappedVa[i] = va;
+                    srbExt->MappedLen[i] = len;
+                    srbExt->SegCount++;
+                    total += len;
+                }
+                if (ok && total >= Srb->DataTransferLength) {
+                    srbExt->TotalLen = total;
+                } else {
+                    MtkUfsReleaseMappedVa(Srb);
                 }
             }
         }
@@ -849,6 +856,7 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     }
 
     if (Srb->PathId != 0 || Srb->TargetId != 0 || Srb->Lun != 0) {
+        MtkUfsReleaseMappedVa(Srb);
         Srb->SrbStatus = SRB_STATUS_SELECTION_TIMEOUT;
         StorPortNotification(RequestComplete, ext, Srb);
         return TRUE;

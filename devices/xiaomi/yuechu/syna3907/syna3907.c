@@ -135,9 +135,9 @@ DECLSPEC_IMPORT NTSTATUS HidRegisterMinidriver(PHID_MINIDRIVER_REGISTRATION Regi
 #define TOUCH_OBJECT_N_X_POS        8
 #define TOUCH_OBJECT_N_Y_POS        9
 
-/* ---- Windows Multi-Touch HID Report Descriptor (5 contacts, 1080x2400) ---- */
+/* ---- Windows Multi-Touch HID Report Descriptor (10 contacts, 1080x2400) ---- */
 
-#define MAX_CONTACTS            5
+#define MAX_CONTACTS            10
 #define REPORT_ID_TOUCH         1
 #define REPORT_ID_MAX_CONTACTS  2
 
@@ -179,16 +179,31 @@ static const UCHAR g_HidReportDescriptor[] = {
     FINGER_COLLECTION,
     FINGER_COLLECTION,
     FINGER_COLLECTION,
+    FINGER_COLLECTION,
+    FINGER_COLLECTION,
+    FINGER_COLLECTION,
+    FINGER_COLLECTION,
+    FINGER_COLLECTION,
     0x05, 0x0D,       /* Usage Page (Digitizer) */
     0x09, 0x54,       /* Usage (Contact Count) */
     0x15, 0x00,       /* Logical Minimum (0) */
-    0x25, MAX_CONTACTS, /* Logical Maximum (5) */
+    0x25, MAX_CONTACTS, /* Logical Maximum (10) */
     0x75, 0x08,       /* Report Size (8) */
+    0x95, 0x01,       /* Report Count (1) */
+    0x81, 0x02,       /* Input (Data, Var, Abs) */
+    0x09, 0x56,       /* Usage (Scan Time) */
+    0x55, 0x0C,       /* Unit Exponent (-4 -> 100us) */
+    0x66, 0x01, 0x10, /* Unit (Seconds) */
+    0x47, 0xFF, 0xFF, 0x00, 0x00, /* Physical Maximum (65535) */
+    0x27, 0xFF, 0xFF, 0x00, 0x00, /* Logical Maximum (65535) */
+    0x75, 0x10,       /* Report Size (16) */
     0x95, 0x01,       /* Report Count (1) */
     0x81, 0x02,       /* Input (Data, Var, Abs) */
     0x85, REPORT_ID_MAX_CONTACTS, /* Report ID (2) */
     0x09, 0x55,       /* Usage (Contact Count Maximum) */
     0x25, MAX_CONTACTS,
+    0x75, 0x08,       /* Report Size (8) */
+    0x95, 0x01,       /* Report Count (1) */
     0xB1, 0x02,       /* Feature (Data, Var, Abs) */
     0xC0              /* End Collection */
 };
@@ -205,7 +220,8 @@ typedef struct _TOUCH_INPUT_REPORT {
     UCHAR             ReportId;
     TOUCH_CONTACT_HID Contacts[MAX_CONTACTS];
     UCHAR             ContactCount;
-} TOUCH_INPUT_REPORT; /* 1 + 5*6 + 1 = 32 bytes */
+    USHORT            ScanTime;
+} TOUCH_INPUT_REPORT; /* 1 + 5*6 + 1 + 2 = 34 bytes */
 #pragma pack(pop)
 
 typedef struct _SYNA_DEV_EXT {
@@ -216,15 +232,109 @@ typedef struct _SYNA_DEV_EXT {
     SIZE_T          PioLen;
     SIZE_T          PeriLen;
     KSPIN_LOCK      Lock;
-    PIRP            PendingReadIrp;
+    PIRP            PendingReadIrps[4];
+    ULONG           PendingReadCount;
+    USHORT          ScanTime;
     KEVENT          StopEvent;
     PVOID           WorkerThread;
     BOOLEAN         Started;
     BOOLEAN         PrevTouched;
+    TOUCH_CONTACT_HID PrevContacts[MAX_CONTACTS];
+    UCHAR           PrevCount;
     uint32_t        SpiCmdFlags;
     TOUCH_INPUT_REPORT LastReport;
     BOOLEAN         HasBufferedReport;
+    BOOLEAN         TouchCfgValid;
+    uint32_t        HdrBits;
+    uint32_t        ObjBits;
+    uint32_t        IdxOff, IdxBits;
+    uint32_t        ClsOff, ClsBits;
+    uint32_t        XOff, XBits;
+    uint32_t        YOff, YBits;
+    uint32_t        MaxX, MaxY;
 } SYNA_DEV_EXT;
+
+static uint32_t SynaReadBits(const uint8_t *buf, uint32_t len_bytes, uint32_t bit_off, uint32_t n_bits)
+{
+    uint32_t val = 0;
+    for (uint32_t i = 0; i < n_bits; i++) {
+        uint32_t b = bit_off + i;
+        uint32_t byte_idx = b >> 3;
+        if (byte_idx >= len_bytes) break;
+        if ((buf[byte_idx] >> (b & 7u)) & 1u) {
+            val |= (1u << i);
+        }
+    }
+    return val;
+}
+
+static void SynaParseReportCfg(SYNA_DEV_EXT *ext, const uint8_t *cfg, uint16_t len)
+{
+    uint32_t pos = 0;
+    BOOLEAN in_obj = FALSE;
+    uint32_t bits = 0;
+    ext->TouchCfgValid = FALSE;
+    ext->HdrBits = 0;
+    ext->ObjBits = 0;
+    ext->IdxOff = ext->IdxBits = 0;
+    ext->ClsOff = ext->ClsBits = 0;
+    ext->XOff = ext->XBits = 0;
+    ext->YOff = ext->YBits = 0;
+
+    while (pos < len) {
+        uint8_t code = cfg[pos++];
+        if (code == TOUCH_END) {
+            break;
+        }
+        if (code == TOUCH_FOREACH_ACTIVE_OBJECT || code == 2u /* FOREACH_OBJECT */) {
+            ext->HdrBits = bits;
+            bits = 0;
+            in_obj = TRUE;
+            continue;
+        }
+        if (code == TOUCH_FOREACH_END) {
+            if (in_obj) {
+                ext->ObjBits = bits;
+                in_obj = FALSE;
+            }
+            break;
+        }
+        if (pos >= len) break;
+        uint8_t nbits = cfg[pos++];
+        if (in_obj) {
+            if (code == TOUCH_OBJECT_N_INDEX)      { ext->IdxOff = bits; ext->IdxBits = nbits; }
+            else if (code == TOUCH_OBJECT_N_CLASS) { ext->ClsOff = bits; ext->ClsBits = nbits; }
+            else if (code == TOUCH_OBJECT_N_X_POS) { ext->XOff   = bits; ext->XBits   = nbits; }
+            else if (code == TOUCH_OBJECT_N_Y_POS) { ext->YOff   = bits; ext->YBits   = nbits; }
+        }
+        bits += nbits;
+    }
+
+    if (ext->ObjBits > 0 && ext->XBits > 0 && ext->YBits > 0) {
+        ext->TouchCfgValid = TRUE;
+    }
+    {
+        char b[96], *p = b;
+        p = mtk_append_str(p, "syna: tcfg v="); p = mtk_append_hex(p, ext->TouchCfgValid ? 1 : 0, 1);
+        p = mtk_append_str(p, " hb="); p = mtk_append_hex(p, ext->HdrBits, 2);
+        p = mtk_append_str(p, " ob="); p = mtk_append_hex(p, ext->ObjBits, 2);
+        p = mtk_append_str(p, " x="); p = mtk_append_hex(p, ext->XOff, 2);
+        p = mtk_append_str(p, ":"); p = mtk_append_hex(p, ext->XBits, 2);
+        p = mtk_append_str(p, " y="); p = mtk_append_hex(p, ext->YOff, 2);
+        p = mtk_append_str(p, ":"); p = mtk_append_hex(p, ext->YBits, 2);
+        p = mtk_append_str(p, "\r\n");
+        mtk_klog(b);
+    }
+}
+
+static USHORT SynaReadScanTime100us(void)
+{
+    uint64_t ticks = 0, freq = 0;
+    __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (ticks));
+    __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
+    if (freq == 0) freq = 13000000ULL;
+    return (USHORT)((ticks * 10000ULL) / freq);
+}
 
 static void zero_mem(void *dst, size_t n) {
     uint8_t *p = (uint8_t *)dst;
@@ -284,10 +394,12 @@ static void MtkSpiInit(SYNA_DEV_EXT *ext)
     mmio_write32(base, SPI_PAD_SEL_REG, 0);
     mmio_write32(base, SPI_CFG3_IPM_REG, 0);
 
-    /* ~4.3 MHz from 26 MHz BCLK: div=6 -> sck_high=2, sck_low=2 */
-    mmio_write32(base, SPI_CFG2_REG, (2u << 16) | 2u);
-    /* enhance_timing: CS_SETUP=4 ([31:16]), CS_HOLD=4 ([15:0]) */
-    mmio_write32(base, SPI_CFG0_REG, (4u << 16) | 4u);
+    /* ~1.18 MHz from 26 MHz BCLK: div=22 -> sck_high=10, sck_low=10.
+     * Hardware-verified on yuechu MT6895 SPI2 with Mode 0 + SAMPLE_SEL + IPM_TICKDLY(1)
+     * -> TCM_STATUS_OK (0x01) on CMD_ENABLE_REPORT (0x05, 0x01, 0x00, 0x11). */
+    mmio_write32(base, SPI_CFG2_REG, (10u << 16) | 10u);
+    /* enhance_timing: CS_SETUP=8 ([31:16]), CS_HOLD=8 ([15:0]) for clean first-bit MISO */
+    mmio_write32(base, SPI_CFG0_REG, (8u << 16) | 8u);
 }
 
 static BOOLEAN MtkSpiXfer(SYNA_DEV_EXT *ext, const uint8_t *tx, uint8_t *rx, uint32_t len)
@@ -426,7 +538,7 @@ static BOOLEAN SynaReadMessage(SYNA_DEV_EXT *ext, uint8_t *code_out, uint8_t *pa
         mtk_klog(b);
     }
 
-    if (!xfer_ok || hdr[0] != TCM_MARKER) return FALSE;
+    if (!xfer_ok || (hdr[0] != TCM_MARKER && hdr[0] != (TCM_MARKER & 0x7Fu))) return FALSE;
 
     uint8_t code = hdr[1];
     uint16_t plen = (uint16_t)hdr[2] | ((uint16_t)hdr[3] << 8);
@@ -444,7 +556,7 @@ static BOOLEAN SynaReadMessage(SYNA_DEV_EXT *ext, uint8_t *code_out, uint8_t *pa
     KeStallExecutionProcessor(50);
     if (!MtkSpiXfer(ext, NULL, tmp, xlen)) return FALSE;
     MtkSpiCsReset(ext);
-    if (tmp[0] == TCM_MARKER && tmp[1] == TCM_STATUS_CONTINUED) {
+    if ((tmp[0] == TCM_MARKER || tmp[0] == (TCM_MARKER & 0x7Fu)) && tmp[1] == TCM_STATUS_CONTINUED) {
         copy_mem(payload, &tmp[2], plen);
         return TRUE;
     }
@@ -453,8 +565,10 @@ static BOOLEAN SynaReadMessage(SYNA_DEV_EXT *ext, uint8_t *code_out, uint8_t *pa
 
 static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
 {
-    /* Verified on yuechu MT6895 SPI2: SPI_CMD_CPHA (0x100) locks cleanly onto 0xA5 marker! */
-    ext->SpiCmdFlags = SPI_CMD_CPHA;
+    /* Hardware-verified on yuechu MT6895 SPI2:
+     * Mode 0 + SAMPLE_SEL + IPM_TICKDLY(1) @ (10<<16)|10 -> TCM_STATUS_OK (0x01)! */
+    ext->SpiCmdFlags = SPI_CMD_SAMPLE_SEL | SPI_CMD_IPM_TICKDLY(1);
+    mmio_write32(ext->SpiBase, SPI_CFG2_REG, (10u << 16) | 10u);
 
     uint8_t code = 0, resp[64];
     uint16_t rlen = 0;
@@ -503,34 +617,93 @@ static void SynaConfigureTouchReport(SYNA_DEV_EXT *ext)
         }
     }
 
-    /* Switch to Mode 3 (CPOL | CPHA = 0x300) cleanly right after boot IDENTIFY,
-     * send CMD_ENABLE_REPORT (0x05, 0x11) with NO prior error-inducing probe cmds
-     * and NO SPI_CMD_RST glitch between TX and RX. */
-    ext->SpiCmdFlags = SPI_CMD_CPOL | SPI_CMD_CPHA;
-    sleep_ms(10);
+    /* Default to 10x subpixel (10799 x 23999) if CMD_GET_APPLICATION_INFO (0x20) fails */
+    ext->MaxX = 10799u;
+    ext->MaxY = 23999u;
 
-    /* Drain any leftover boot/pending reports */
-    for (int i = 0; i < 4 && SynaIrqAsserted(ext); i++) {
-        SynaReadMessage(ext, &code, resp, sizeof(resp), &rlen);
-        sleep_ms(5);
-    }
-
+    /* Query CMD_GET_APPLICATION_INFO (0x20) right after boot IDENTIFY for true MaxX/MaxY */
     {
-        uint8_t cmd_buf[4] = { 0x05u, 0x01u, 0x00u, TCM_REPORT_TOUCH };
-        MtkSpiXfer(ext, cmd_buf, NULL, 4);
-        for (int w = 0; w < 20 && !SynaIrqAsserted(ext); w++) sleep_ms(5);
-        zero_mem(resp, sizeof(resp));
+        sleep_ms(10);
+        SynaSendCmd(ext, 0x20u, NULL, 0);
         code = 0; rlen = 0;
-        if (SynaIrqAsserted(ext)) {
-            SynaReadMessage(ext, &code, resp, sizeof(resp), &rlen);
+        uint8_t app_buf[64];
+        zero_mem(app_buf, sizeof(app_buf));
+        for (int w = 0; w < 40; w++) {
+            sleep_ms(5);
+            if (SynaIrqAsserted(ext) && SynaReadMessage(ext, &code, app_buf, sizeof(app_buf), &rlen)) break;
         }
-        char b[80], *p = b;
-        p = mtk_append_str(p, "syna: en3 c=0x"); p = mtk_append_hex(p, code, 2);
+        if (code == TCM_STATUS_OK && rlen >= 36) {
+            /* struct syna_tcm_app_info (46 bytes):
+             *   [16..31] customer_config_id[16]
+             *   [32..33] max_x, [34..35] max_y, [36..37] max_objects */
+            uint16_t mx = (uint16_t)app_buf[32] | ((uint16_t)app_buf[33] << 8);
+            uint16_t my = (uint16_t)app_buf[34] | ((uint16_t)app_buf[35] << 8);
+            if (mx >= 1000 && my >= 2000) {
+                ext->MaxX = mx;
+                ext->MaxY = my;
+            }
+        }
+        char b[96], *p = b;
+        p = mtk_append_str(p, "syna: app c=0x"); p = mtk_append_hex(p, code, 2);
         p = mtk_append_str(p, " l=0x"); p = mtk_append_hex(p, rlen, 2);
-        p = mtk_append_str(p, " irq="); p = mtk_append_hex(p, SynaIrqAsserted(ext) ? 1 : 0, 1);
-        p = mtk_append_str(p, " m=0x"); p = mtk_append_hex(p, mode, 2);
+        p = mtk_append_str(p, " mx="); p = mtk_append_hex(p, ext->MaxX, 4);
+        p = mtk_append_str(p, " my="); p = mtk_append_hex(p, ext->MaxY, 4);
         p = mtk_append_str(p, "\r\n");
         mtk_klog(b);
+    }
+
+    /* Send CMD_ENABLE_REPORT (0x05, 0x01, 0x00, 0x11) and query default touch report layout */
+    {
+        uint8_t en_rep = TCM_REPORT_TOUCH;
+        SynaSendCmd(ext, 0x05u, &en_rep, 1);
+        BOOLEAN en_ok = FALSE;
+        code = 0; rlen = 0;
+        for (int w = 0; w < 20; w++) {
+            sleep_ms(10);
+            zero_mem(resp, sizeof(resp));
+            if (SynaReadMessage(ext, &code, resp, sizeof(resp), &rlen)) {
+                en_ok = TRUE;
+                break;
+            }
+        }
+        {
+            char b[64], *p = b;
+            p = mtk_append_str(p, "syna: en_touch ok="); p = mtk_append_hex(p, en_ok ? 1 : 0, 1);
+            p = mtk_append_str(p, " c=0x"); p = mtk_append_hex(p, code, 2);
+            p = mtk_append_str(p, "\r\n");
+            mtk_klog(b);
+        }
+
+        /* Query default touch report layout with CMD_GET_TOUCH_REPORT_CONFIG (0x25)
+         * and parse bit offsets dynamically (no CMD_SET_TOUCH_REPORT_CONFIG needed). */
+        sleep_ms(5);
+        SynaSendCmd(ext, 0x25u, NULL, 0);
+        BOOLEAN g_ok = FALSE;
+        code = 0; rlen = 0;
+        uint8_t cfg_buf[160];
+        zero_mem(cfg_buf, sizeof(cfg_buf));
+        for (int w = 0; w < 30; w++) {
+            sleep_ms(10);
+            if (!SynaIrqAsserted(ext)) continue;
+            if (SynaReadMessage(ext, &code, cfg_buf, sizeof(cfg_buf), &rlen)) {
+                g_ok = TRUE;
+                break;
+            }
+        }
+        {
+            char b[128], *p = b;
+            p = mtk_append_str(p, "syna: getcfg ok="); p = mtk_append_hex(p, g_ok ? 1 : 0, 1);
+            p = mtk_append_str(p, " c=0x"); p = mtk_append_hex(p, code, 2);
+            p = mtk_append_str(p, " l=0x"); p = mtk_append_hex(p, rlen, 2);
+            p = mtk_append_str(p, " d=");
+            for (int k = 0; k < 16 && k < rlen; k++) p = mtk_append_hex(p, cfg_buf[k], 2);
+            p = mtk_append_str(p, "\r\n");
+            mtk_klog(b);
+        }
+        if (g_ok && code == TCM_STATUS_OK && rlen > 0) {
+            if (rlen > sizeof(cfg_buf)) rlen = sizeof(cfg_buf);
+            SynaParseReportCfg(ext, cfg_buf, rlen);
+        }
     }
     return;
 #if 0
@@ -686,9 +859,13 @@ static void SynaDeliverReport(SYNA_DEV_EXT *ext, const TOUCH_INPUT_REPORT *rep)
     PIRP irp = NULL;
 
     KeAcquireSpinLock(&ext->Lock, &irql);
-    if (ext->PendingReadIrp != NULL) {
-        irp = ext->PendingReadIrp;
-        ext->PendingReadIrp = NULL;
+    if (ext->PendingReadCount > 0) {
+        irp = ext->PendingReadIrps[0];
+        for (ULONG i = 1; i < ext->PendingReadCount; i++) {
+            ext->PendingReadIrps[i - 1] = ext->PendingReadIrps[i];
+        }
+        ext->PendingReadCount--;
+        ext->PendingReadIrps[ext->PendingReadCount] = NULL;
     } else {
         ext->LastReport = *rep;
         ext->HasBufferedReport = TRUE;
@@ -696,6 +873,16 @@ static void SynaDeliverReport(SYNA_DEV_EXT *ext, const TOUCH_INPUT_REPORT *rep)
     KeReleaseSpinLock(&ext->Lock, irql);
 
     if (irp) {
+        static uint32_t hid_sent = 0;
+        if (hid_sent < 4) {
+            hid_sent++;
+            char b[96], *p = b;
+            p = mtk_append_str(p, "syna: hid n="); p = mtk_append_hex(p, rep->ContactCount, 2);
+            p = mtk_append_str(p, " x="); p = mtk_append_hex(p, rep->Contacts[0].X, 4);
+            p = mtk_append_str(p, " y="); p = mtk_append_hex(p, rep->Contacts[0].Y, 4);
+            p = mtk_append_str(p, "\r\n");
+            mtk_klog(b);
+        }
         PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
         ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
         if (outLen >= sizeof(TOUCH_INPUT_REPORT) && irp->UserBuffer) {
@@ -722,10 +909,13 @@ static VOID SynaWorkerThread(PVOID Context)
     LARGE_INTEGER pollWait;
     pollWait.QuadPart = -40000LL; /* 4 ms */
 
+    uint32_t idle_ticks = 0;
     while (KeWaitForSingleObject(&ext->StopEvent, Executive, KernelMode, FALSE, &pollWait) == 0x102 /* STATUS_TIMEOUT */) {
         if (!SynaIrqAsserted(ext)) {
-            continue;
+            /* Fallback 20ms poll in case ATTN/IRQ line stays high */
+            if (++idle_ticks < 5) continue;
         }
+        idle_ticks = 0;
 
         uint8_t code = 0;
         uint16_t plen = 0;
@@ -751,32 +941,86 @@ static VOID SynaWorkerThread(PVOID Context)
         zero_mem(&rep, sizeof(rep));
         rep.ReportId = REPORT_ID_TOUCH;
 
-        uint32_t count = plen / 6u;
-        if (count > MAX_CONTACTS) count = MAX_CONTACTS;
+        TOUCH_CONTACT_HID cur[MAX_CONTACTS];
+        UCHAR cur_cnt = 0;
+        zero_mem(cur, sizeof(cur));
 
-        UCHAR active = 0;
-        for (uint32_t i = 0; i < count; i++) {
-            uint8_t id  = payload[i * 6 + 0];
-            uint8_t cls = payload[i * 6 + 1];
-            uint16_t x  = (uint16_t)payload[i * 6 + 2] | ((uint16_t)payload[i * 6 + 3] << 8);
-            uint16_t y  = (uint16_t)payload[i * 6 + 4] | ((uint16_t)payload[i * 6 + 5] << 8);
+        if (ext->TouchCfgValid && ext->ObjBits > 0) {
+            uint32_t total_bits = (uint32_t)plen * 8u;
+            uint32_t bit = ext->HdrBits;
+            while (bit + ext->ObjBits <= total_bits && cur_cnt < MAX_CONTACTS) {
+                uint32_t id  = ext->IdxBits ? SynaReadBits(payload, plen, bit + ext->IdxOff, ext->IdxBits) : cur_cnt;
+                uint32_t cls = ext->ClsBits ? SynaReadBits(payload, plen, bit + ext->ClsOff, ext->ClsBits) : 1u;
+                uint32_t x   = SynaReadBits(payload, plen, bit + ext->XOff, ext->XBits);
+                uint32_t y   = SynaReadBits(payload, plen, bit + ext->YOff, ext->YBits);
+                bit += ext->ObjBits;
 
-            if (cls == 0) continue; /* lifted / no object */
-            if (x > 1079) x = 1079;
-            if (y > 2399) y = 2399;
+                if (cls == 0) continue; /* lifted / no object */
+                if (ext->MaxX > 0 && ext->MaxY > 0) {
+                    x = (x * 1079u) / ext->MaxX;
+                    y = (y * 2399u) / ext->MaxY;
+                }
+                if (x > 1079) x = 1079;
+                if (y > 2399) y = 2399;
 
-            rep.Contacts[active].TipSwitch = 1;
-            rep.Contacts[active].ContactId = id;
-            rep.Contacts[active].X = x;
-            rep.Contacts[active].Y = y;
-            active++;
+                cur[cur_cnt].TipSwitch = 1;
+                cur[cur_cnt].ContactId = (UCHAR)id;
+                cur[cur_cnt].X = (USHORT)x;
+                cur[cur_cnt].Y = (USHORT)y;
+                cur_cnt++;
+            }
+        } else {
+            uint32_t count = plen / 6u;
+            if (count > MAX_CONTACTS) count = MAX_CONTACTS;
+            for (uint32_t i = 0; i < count; i++) {
+                uint8_t id  = payload[i * 6 + 0];
+                uint8_t cls = payload[i * 6 + 1];
+                uint16_t x  = (uint16_t)payload[i * 6 + 2] | ((uint16_t)payload[i * 6 + 3] << 8);
+                uint16_t y  = (uint16_t)payload[i * 6 + 4] | ((uint16_t)payload[i * 6 + 5] << 8);
+                if (cls == 0) continue;
+                if (x > 1079) x = 1079;
+                if (y > 2399) y = 2399;
+                cur[cur_cnt].TipSwitch = 1;
+                cur[cur_cnt].ContactId = id;
+                cur[cur_cnt].X = x;
+                cur[cur_cnt].Y = y;
+                cur_cnt++;
+            }
         }
 
-        rep.ContactCount = active;
-        if (active > 0 || ext->PrevTouched) {
-            ext->PrevTouched = (active > 0);
+        /* Build Windows-compliant multi-touch report:
+         * include all currently down fingers (TipSwitch=1) plus explicit UP (TipSwitch=0)
+         * for any finger that was down in the previous frame and just lifted. */
+        UCHAR out_cnt = 0;
+        for (UCHAR i = 0; i < cur_cnt && out_cnt < MAX_CONTACTS; i++) {
+            rep.Contacts[out_cnt++] = cur[i];
+        }
+        for (UCHAR p = 0; p < ext->PrevCount && out_cnt < MAX_CONTACTS; p++) {
+            BOOLEAN still_down = FALSE;
+            for (UCHAR i = 0; i < cur_cnt; i++) {
+                if (cur[i].ContactId == ext->PrevContacts[p].ContactId) {
+                    still_down = TRUE;
+                    break;
+                }
+            }
+            if (!still_down) {
+                rep.Contacts[out_cnt] = ext->PrevContacts[p];
+                rep.Contacts[out_cnt].TipSwitch = 0;
+                out_cnt++;
+            }
+        }
+
+        if (out_cnt > 0) {
+            rep.ContactCount = out_cnt;
+            rep.ScanTime = SynaReadScanTime100us();
             SynaDeliverReport(ext, &rep);
         }
+
+        for (UCHAR i = 0; i < cur_cnt; i++) {
+            ext->PrevContacts[i] = cur[i];
+        }
+        ext->PrevCount = cur_cnt;
+        ext->PrevTouched = (cur_cnt > 0);
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -978,6 +1222,7 @@ static NTSTATUS SynaInternalIoctl(PDEVICE_OBJECT DevObj, PIRP Irp)
     case IOCTL_HID_READ_REPORT: {
         KIRQL irql;
         BOOLEAN immediate = FALSE;
+        BOOLEAN queued = FALSE;
         TOUCH_INPUT_REPORT rep;
 
         KeAcquireSpinLock(&ext->Lock, &irql);
@@ -985,14 +1230,19 @@ static NTSTATUS SynaInternalIoctl(PDEVICE_OBJECT DevObj, PIRP Irp)
             rep = ext->LastReport;
             ext->HasBufferedReport = FALSE;
             immediate = TRUE;
-        } else {
+        } else if (ext->PendingReadCount < 4) {
             IoMarkIrpPending(Irp);
-            ext->PendingReadIrp = Irp;
+            ext->PendingReadIrps[ext->PendingReadCount++] = Irp;
+            queued = TRUE;
         }
         KeReleaseSpinLock(&ext->Lock, irql);
 
-        if (!immediate) {
+        if (queued) {
             return STATUS_PENDING;
+        }
+        if (!immediate) {
+            st = (NTSTATUS)0x80000011L; /* STATUS_DEVICE_BUSY */
+            break;
         }
         if (outLen >= sizeof(TOUCH_INPUT_REPORT) && Irp->UserBuffer) {
             copy_mem(Irp->UserBuffer, &rep, sizeof(TOUCH_INPUT_REPORT));
