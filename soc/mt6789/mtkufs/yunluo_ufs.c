@@ -9,8 +9,7 @@
 #include "yu_trace.h"
 #include "yu_cow.h"
 #include "yu_gpt.h"
-#include "yu_gpt_compat_lun2.h"
-#include "yu_lun2_gpt_guard.h"
+#include "mtk_gpt_compat.h"
 
 #define YU_MMIO_BASE 0x11270000u
 #define YU_MMIO_SIZE 0x2300u
@@ -49,6 +48,7 @@ typedef struct YU_LUN_VIEW {
     ULONG blockBytes;
     BOOLEAN geometryReady, gptStarted, gptDone;
     YU_GPT_VIEW gpt;
+    MTK_GPT_COMPAT mtkGpt;
 } YU_LUN_VIEW;
 typedef enum YU_ACTIVE_KIND {
     YuActiveSrb=0, YuActiveCapacity16, YuActiveCapacity10, YuActiveGptRead
@@ -377,6 +377,19 @@ static void continue_discovery(YU_ADAPTER *a,PSCSI_REQUEST_BLOCK srb)
     unsigned int blocks;
     UCHAR cdb[16]={0};
     if(!view->geometryReady) { issue_capacity(a,srb,FALSE); return; }
+    if(srb->Lun==2) {
+        if(!view->gptStarted) {
+            view->gptStarted=TRUE;
+            if(!mtk_gpt_init(&view->mtkGpt,a->gptStorage+(ULONG)srb->Lun*YU_GPT_STORAGE_BYTES,
+                             view->blockBytes,view->lastLba)) view->gptDone=TRUE;
+        }
+        if(!view->gptDone && mtk_gpt_next_read(&view->mtkGpt,&lba,&blocks)) {
+            cdb[0]=0x88; be64_store(cdb+2,lba); yu_be32_store(cdb+10,blocks);
+            issue_internal_read(a,srb,YuActiveGptRead,cdb,16,blocks*view->blockBytes); return;
+        }
+        view->gptDone=TRUE; a->active=NULL; a->activeKind=YuActiveSrb;
+        start_io(a,srb); return;
+    }
     if(!view->gptStarted) {
         view->gptStarted=TRUE;
         if(!yu_gpt_configure(&view->gpt,a->gptStorage+(ULONG)srb->Lun*YU_GPT_STORAGE_BYTES,
@@ -813,19 +826,12 @@ static BOOLEAN start_io(PVOID extension,PSCSI_REQUEST_BLOCK srb)
         else { complete(a,srb,SRB_STATUS_INVALID_REQUEST); return TRUE; }
     }
     view=&a->lunView[srb->Lun];
-    /* LUN2: original media path with targeted GPT corruption write guard.
-     * Normal partition creation/resizing is allowed as long as LBA1/LBA2 and
-     * backup header/entry0 keep a valid standard layout preserving misc.
-     * Invalid GPT writes silently succeed (matching yuechu) so Windows
-     * 24H2/25H2 partmgr.sys does not mark the disk read-only or offline. */
+    /* LUN2: generic MTK GPT read/write compatibility. Discover GPT lazily on
+     * first block I/O; normal data and standard GPT disks pass through. */
     if(!flush && srb->Lun==2) {
         YU_RW l2rw={0};
-        if(decode_rw(srb->Cdb,srb->CdbLength,&l2rw)==1 && l2rw.write) {
-            ULONGLONG l2Last=view->geometryReady ? view->lastLba : 0ULL;
-            if(!yu_lun2_gpt_write_allow((const UCHAR *)srb->DataBuffer,srb->DataTransferLength,
-                                        l2rw.lba,l2rw.blocks,4096u,l2Last)) {
-                complete_good(a,srb,srb->DataTransferLength); return TRUE;
-            }
+        if(decode_rw(srb->Cdb,srb->CdbLength,&l2rw)==1 && l2rw.blocks && !view->gptDone) {
+            continue_discovery(a,srb); return TRUE;
         }
     }
     decoded=(flush || srb->Lun==2)?0:decode_rw(srb->Cdb,srb->CdbLength,&rw);
@@ -890,7 +896,14 @@ static BOOLEAN start_io(PVOID extension,PSCSI_REQUEST_BLOCK srb)
                ++a->tag,flush ? flushCdb : srb->Cdb,flush ? 10 : srb->CdbLength,
                srb->DataTransferLength,direction);
     if(a->hciVersion<=0x110u) trd->header&=0x0fffffffu; /* legacy SCSI CT0; modern CT1 */
-    if(direction==1) StorPortMoveMemory(a->dma+YU_DATA_OFFSET,srb->DataBuffer,srb->DataTransferLength);
+    if(direction==1) {
+        StorPortMoveMemory(a->dma+YU_DATA_OFFSET,srb->DataBuffer,srb->DataTransferLength);
+        if(!flush && srb->Lun==2 && view->gptDone) {
+            YU_RW l2rw={0};
+            if(decode_rw(srb->Cdb,srb->CdbLength,&l2rw)==1 && l2rw.write)
+                mtk_gpt_on_write(&view->mtkGpt,a->dma+YU_DATA_OFFSET,srb->DataTransferLength,l2rw.lba);
+        }
+    }
     /* Mandatory final wire-level defense: writes can never reach LUN0/1,
      * including a crafted read opcode with outbound transfer flags. */
     if(cmd->request[2]<2 && !read_only_cdb(cmd->request+16,flush?10:srb->CdbLength,direction,srb->DataTransferLength)) {
@@ -940,7 +953,8 @@ static BOOLEAN interrupt(PVOID extension)
             a->active=NULL; a->activeKind=YuActiveSrb;
             complete_sense(a,srb,4,0x44,0); return TRUE;
         }
-        yu_gpt_supply(&a->lunView[srb->Lun].gpt,a->dma+YU_DATA_OFFSET,length,valid);
+        if(srb->Lun==2) mtk_gpt_supply(&a->lunView[2].mtkGpt,a->dma+YU_DATA_OFFSET,length,valid);
+        else yu_gpt_supply(&a->lunView[srb->Lun].gpt,a->dma+YU_DATA_OFFSET,length,valid);
         continue_discovery(a,srb); return TRUE;
     }
     length=srb->DataTransferLength;
@@ -962,11 +976,8 @@ static BOOLEAN interrupt(PVOID extension)
                     yu_cow_merge(&a->cow,srb->Lun,offset,a->dma+YU_DATA_OFFSET,length);
                     yu_gpt_patch_read(&view->gpt,offset,a->dma+YU_DATA_OFFSET,length);
                 }
-                /* The observed LUN2 GPT heads use a misplaced primary array
-                 * pointer and a padded-buffer CRC. Normalize only matching
-                 * returned header bytes; all physical writes stay direct. */
-                if(srb->Lun==2 && decode_rw(srb->Cdb,srb->CdbLength,&rw)==1 && !rw.write)
-                    yu_gpt_compat_lun2(a->dma+YU_DATA_OFFSET,length,rw.lba,4096u);
+                if(srb->Lun==2 && view->gptDone && decode_rw(srb->Cdb,srb->CdbLength,&rw)==1 && !rw.write)
+                    mtk_gpt_patch_read(&view->mtkGpt,a->dma+YU_DATA_OFFSET,length,rw.lba);
                 StorPortMoveMemory(srb->DataBuffer,a->dma+YU_DATA_OFFSET,length);
             }
             srb->DataTransferLength=length;
