@@ -27,6 +27,7 @@ rubens: $(OUTDIR)/rubens/mtkbat.sys $(OUTDIR)/rubens/mtkkeys.sys $(OUTDIR)/ruben
 
 # Opt-in KMDF target, with its own WDK compiler and linker settings.
 include devices/xiaomi/rothko/goodix/windows/rothkotouch.mk
+include soc/mt6989/mtkufs/mtkufs.mk
 
 $(OUTDIR):
 	mkdir -p $(OUTDIR)

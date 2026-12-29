@@ -1,12 +1,15 @@
 # From the repository root: make rothko [ROTHKO_KITS=/path/to/nuget-26100.6584]
 # The NuGet directory contains microsoft.windows.wdk.arm64 and microsoft.windows.sdk.cpp.
 ROTHKO_KITS ?= /mnt/win/D盘/漏洞/yunluoWOA/.toolchains/nuget-26100.6584
+ROTHKO_MSLINK ?= /mnt/win/Win11C盘/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/arm64/link.exe
 RT_WDK := $(ROTHKO_KITS)/microsoft.windows.wdk.arm64/c
 RT_SHARED := $(ROTHKO_KITS)/microsoft.windows.sdk.cpp/c/Include/10.0.26100.0/shared
 RT_KM := $(RT_WDK)/Include/10.0.26100.0/km
 RT_WDF := $(RT_WDK)/Include/wdf/kmdf/1.15
 RT_LIB := $(RT_WDK)/Lib/10.0.26100.0/km/ARM64
 RT_WDFLIB := $(RT_WDK)/Lib/wdf/kmdf/ARM64/1.15
+RT_LIB_W := $(shell winepath -w "$(RT_LIB)")
+RT_WDFLIB_W := $(shell winepath -w "$(RT_WDFLIB)")
 RT_SRC := devices/xiaomi/rothko/goodix/windows
 RT_HID := devices/xiaomi/yunluo/nt36523/hid
 RT_OBJ := $(OUTDIR)/rothkotouch-obj
@@ -35,10 +38,11 @@ $(RT_OBJS): $(RT_OBJ)/wdk.json
 -include $(RT_OBJS:%=%.d)
 
 $(OUTDIR)/rothkotouch.sys: $(RT_OBJS)
-	$(LD) /machine:arm64 /subsystem:native,10.00 /osversion:10.00 /driver:wdm \
-	    /entry:FxDriverEntry /nodefaultlib /dynamicbase /nxcompat /integritycheck \
-	    /opt:ref /opt:icf /incremental:no /release /out:$@ $^ \
-	    /libpath:"$(RT_LIB)" /libpath:"$(RT_WDFLIB)" \
+	wine "$(ROTHKO_MSLINK)" /NOLOGO /MACHINE:ARM64 /DRIVER \
+	    /SUBSYSTEM:NATIVE,10.0 /OSVERSION:10.0 /ENTRY:FxDriverEntry \
+	    /NODEFAULTLIB /DYNAMICBASE /NXCOMPAT /OPT:REF /OPT:ICF /INCREMENTAL:NO /RELEASE \
+	    /OUT:$@ $^ \
+	    /LIBPATH:"$(RT_LIB_W)" /LIBPATH:"$(RT_WDFLIB_W)" \
 	    wdfdriverentry.lib wdfldr.lib ntoskrnl.lib hal.lib bufferoverflowfastfailk.lib
 
 $(OUTDIR)/rothkotouch.inf: $(RT_SRC)/rothkotouch.inf | $(OUTDIR)

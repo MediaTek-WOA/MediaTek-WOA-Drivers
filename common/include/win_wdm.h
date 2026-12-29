@@ -532,6 +532,7 @@ DECLSPEC_IMPORT VOID     KeStallExecutionProcessor(ULONG MicroSeconds);
 DECLSPEC_IMPORT VOID     KeInitializeSpinLock(PKSPIN_LOCK SpinLock);
 DECLSPEC_IMPORT VOID     KeInitializeDpc(PKDPC Dpc, PVOID DeferredRoutine, PVOID DeferredContext);
 DECLSPEC_IMPORT BOOLEAN  KeInsertQueueDpc(PKDPC Dpc, PVOID SystemArgument1, PVOID SystemArgument2);
+DECLSPEC_IMPORT VOID     KeFlushQueuedDpcs(VOID);
 DECLSPEC_IMPORT KIRQL    KeAcquireSpinLockRaiseToDpc(PKSPIN_LOCK SpinLock);
 DECLSPEC_IMPORT VOID     KeReleaseSpinLock(PKSPIN_LOCK SpinLock, KIRQL NewIrql);
 DECLSPEC_IMPORT NTSTATUS IoCreateDevice(PDRIVER_OBJECT DriverObject, ULONG DeviceExtensionSize, PUNICODE_STRING DeviceName, DEVICE_TYPE DeviceType, ULONG DeviceCharacteristics, BOOLEAN Exclusive, PDEVICE_OBJECT *DeviceObject);
@@ -558,7 +559,11 @@ DECLSPEC_IMPORT VOID     RtlInitUnicodeString(PUNICODE_STRING DestinationString,
 
 /* PASSIVE_LEVEL kernel log helper: appends ASCII string to \??\X:\MT6895-Drivers\klog.txt */
 static inline void mtk_klog(const char *msg) {
+#ifndef MTK_KLOG_PATH
     static const WCHAR log_path[] = L"\\??\\X:\\MT6895-Drivers\\klog.txt";
+#else
+    static const WCHAR log_path[] = MTK_KLOG_PATH;
+#endif
     UNICODE_STRING us;
     us.Buffer = (PWSTR)log_path;
     us.Length = (USHORT)(sizeof(log_path) - sizeof(WCHAR));

@@ -1,6 +1,6 @@
 """Build a fresh SHA-256 Windows driver catalog for an already signed SYS.
 
-Usage: python3 -I catalog.py PACKAGE_DIR OSSLSIGNCODE TEST_CERT_PEM OUTPUT_CAT
+Usage: python3 -I catalog.py PACKAGE_DIR OSSLSIGNCODE TEST_CERT_PEM OUTPUT_CAT [SYS_NAME] [INF_NAME]
 The output is a CTL without signers. Sign it with osslsigncode afterwards.
 """
 import datetime
@@ -53,17 +53,21 @@ def member(name, digest, pe):
 
 
 def main():
-    folder, tool, cert, output = map(Path, sys.argv[1:])
-    driver = folder / 'rothkotouch.sys'
-    inf = folder / 'rothkotouch.inf'
+    folder, tool, cert, output = map(Path, sys.argv[1:5])
+    sys_name = sys.argv[5] if len(sys.argv) > 5 else 'rothkotouch.sys'
+    inf_name = sys.argv[6] if len(sys.argv) > 6 else 'rothkotouch.inf'
+    driver = folder / sys_name
+    inf = folder / inf_name
     result = subprocess.check_output([tool, 'verify', '-CAfile', cert, '-in', driver], text=True)
     matches = re.findall(r'Calculated message digest\s*:\s*([A-Fa-f0-9]{64})\b', result)
-    if len(matches) != 1 or 'ACPI\\ROTH0001' not in inf.read_text():
+    inf_text = inf.read_text()
+    if len(matches) != 1 or ('ACPI\\ROTH0001' not in inf_text and 'ACPI\\MTKU0001' not in inf_text):
         raise ValueError('Driver verification or INF match failed')
     entries = [member(driver.name, bytes.fromhex(matches[0]), True),
                member(inf.name, hashlib.sha256(inf.read_bytes()).digest(), False)]
+    hwid = 'acpi\\mtku0001' if 'ACPI\\MTKU0001' in inf_text else 'acpi\\roth0001'
     attributes = seq(*(seq(ms('12.2.1'), octets(attr(k, v))) for k, v in [
-        ('OS', '_v100_ARM64_21H2,_v100_ARM64_22H2'), ('HWID1', 'acpi\\roth0001')]))
+        ('OS', '_v100_ARM64_21H2,_v100_ARM64_22H2'), ('HWID1', hwid)]))
     ctl = seq(seq(ms('12.1.1')), octets(uuid.uuid4().bytes_le),
               core.UTCTime(datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)).dump(),
               seq(ms('12.1.3'), core.Null().dump()), seq(*entries), der(0xa0, attributes))
