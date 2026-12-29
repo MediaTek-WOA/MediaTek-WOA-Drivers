@@ -93,6 +93,63 @@ CAVE_TEMPLATE = bytes.fromhex(
 )
 assert len(CAVE_TEMPLATE) == 188
 
+# Pre-assembled 188-byte ARM64 cave for Win11 24H2/25H2 (Build 26100/26200).
+# Entry contract at UsbDevice_SendConfigureEndpointCommand hook point (`str x20, [x19, #imm]`):
+#   x19 = UsbDevice* (preserved)
+#   x20 = InputContextVA (may be NULL, preserved)
+#   x8  = LIVE pointer to InputContextBuffer slot (MUST BE PRESERVED!)
+#   x0..x7, x9..x15 are dead caller-saved scratch registers at hook point.
+CAVE_TEMPLATE_24H2 = bytes.fromhex(
+    "740e01f9"  # +0x00: str  x20, [x19, #0x218] (replaced with original displaced insn)
+    "b40500b4"  # +0x04: cbz  x20, done
+    "600640f9"  # +0x08: ldr  x0, [x19, #0x8]    (ControllerData)
+    "600500b4"  # +0x0c: cbz  x0, done
+    "002c40f9"  # +0x10: ldr  x0, [x0, #0x58]    (RegisterData)
+    "200500b4"  # +0x14: cbz  x0, done
+    "006840b9"  # +0x18: ldr  w0, [x0, #0x68]    (HCCPARAMS1)
+    "01048052"  # +0x1c: mov  w1, #32
+    "40001036"  # +0x20: tbz  w0, #2, stride_ok
+    "01088052"  # +0x24: mov  w1, #64
+    "820640b9"  # +0x28: ldr  w2, [x20, #4]      (AddContextFlags)
+    "8302018b"  # +0x2c: add  x3, x20, x1        (SlotContext)
+    "640040b9"  # +0x30: ldr  w4, [x3]
+    "845c1453"  # +0x34: ubfx w4, w4, #20, #4    (Speed: 1=FS, 2=LS, 3=HS, 4=SS)
+    "650840b9"  # +0x38: ldr  w5, [x3, #8]
+    "a51c0012"  # +0x3c: and  w5, w5, #0xff      (TTHubSlotId)
+    "46008052"  # +0x40: mov  w6, #2             (dci = 2)
+    "27008052"  # +0x44: mov  w7, #1             (loop:)
+    "e720c61a"  # +0x48: lsl  w7, w7, w6
+    "5f00076a"  # +0x4c: tst  w2, w7
+    "c0020054"  # +0x50: b.eq next_ep
+    "c7040091"  # +0x54: add  x7, x6, #1
+    "e77c019b"  # +0x58: mul  x7, x7, x1
+    "8702078b"  # +0x5c: add  x7, x20, x7        (ep = InputCtx + (dci+1)*stride)
+    "e00440b9"  # +0x60: ldr  w0, [x7, #4]       (DW1)
+    "20021836"  # +0x64: tbz  w0, #3, next_ep    (bit 3 == 1 iff Periodic EP)
+    "9f040071"  # +0x68: cmp  w4, #1             (FS?)
+    "e0000054"  # +0x6c: b.eq is_lsfs
+    "9f080071"  # +0x70: cmp  w4, #2             (LS?)
+    "a0000054"  # +0x74: b.eq is_lsfs
+    "a4000034"  # +0x78: cbz  w4, is_direct_lsfs
+    "2a008152"  # +0x7c: mov  w10, #0x801        (HS/SS: EP_BPKTS(1)|EP_BBM(1))
+    "cd080012"  # +0x80: and  w13, w6, #7        (offset = dci & 7)
+    "07000014"  # +0x84: b    write_ep
+    "85000035"  # +0x88: cbnz w5, is_tt_lsfs     (is_lsfs:)
+    "2a008052"  # +0x8c: mov  w10, #1            (is_direct_lsfs: EP_BPKTS(1))
+    "0d008052"  # +0x90: mov  w13, #0
+    "03000014"  # +0x94: b    write_ep
+    "2a608052"  # +0x98: mov  w10, #0x301        (is_tt_lsfs: EP_BPKTS(1)|EP_BCSCOUNT(3))
+    "cd040012"  # +0x9c: and  w13, w6, #3        (offset = dci & 3)
+    "ea1400b9"  # +0xa0: str  w10, [x7, #0x14]   (write_ep: DW5)
+    "ed1800b9"  # +0xa4: str  w13, [x7, #0x18]   (DW6)
+    "c6040011"  # +0xa8: add  w6, w6, #1         (next_ep:)
+    "df800071"  # +0xac: cmp  w6, #32
+    "a3fcff54"  # +0xb0: b.lo loop
+    "9f3f03d5"  # +0xb4: dsb  sy
+    "1f2003d5"  # +0xb8: nop                     (done: replaced with `b ret_va`)
+)
+assert len(CAVE_TEMPLATE_24H2) == 188
+
 
 def encode_arm64_b(src_va: int, dst_va: int) -> bytes:
     diff = dst_va - src_va
@@ -150,25 +207,32 @@ def find_pub32_in_pdb(pdb_path: str, symbol_name: str):
 
 def locate_hook_site(data: bytearray, pe: pefile.PE, fn_rva: int):
     """
-    Scan UsbDevice_SendConfigureEndpointCommand for:
-      str x9, [x0, #imm]   (storing InputContextVA into CRB, typically #0x210)
-      ldr x9, [x11]        (0xf9400169, loading InputContextBuffer pointer)
-      cbz x9, ...
+    Scan UsbDevice_SendConfigureEndpointCommand for either:
+      - Win11 22H2/23H2 (22621/22631):
+          str x9, [x0, #imm]
+          ldr x9, [x11]        (0xf9400169)
+          cbz x9, ...
+      - Win11 24H2/25H2 (26100/26200):
+          str x20, [x19, #imm]
+          ldr x8, [x8]         (0xf9400108)
+          cbz x8, ...
+    Returns (hook_rva, hook_off, orig_insn, cave_template).
     """
     fn_off = pe.get_offset_from_rva(fn_rva)
-    for i in range(0, 128):
+    for i in range(0, 200):
         off = fn_off + i * 4
         if off + 12 > len(data):
             break
         i0, i1, i2 = struct.unpack_from("<III", data, off)
-        # i0: str x9, [x0, #imm12*8] => opcode 0xf9000009 masked with 0xffc003ff == 0xf9000009
-        # i1: ldr x9, [x11]          => 0xf9400169
-        # i2: cbz x9, ...            => (i2 & 0xff00001f) == 0xb4000009
+        # 22H2/23H2: str x9, [x0, #imm]; ldr x9, [x11]; cbz x9, ...
         if (i0 & 0xFFC003FF) == 0xF9000009 and i1 == 0xF9400169 and (i2 & 0xFF00001F) == 0xB4000009:
-            return fn_rva + i * 4, off, i0
+            return fn_rva + i * 4, off, i0, CAVE_TEMPLATE
+        # 24H2/25H2: str x20, [x19, #imm]; ldr x8, [x8]; cbz x8, ...
+        if (i0 & 0xFFC003FF) == 0xF9000274 and i1 == 0xF9400108 and (i2 & 0xFF00001F) == 0xB4000008:
+            return fn_rva + i * 4, off, i0, CAVE_TEMPLATE_24H2
     raise RuntimeError(
-        "Could not locate `str x9, [x0, #imm]; ldr x9, [x11]; cbz x9` pattern in "
-        "UsbDevice_SendConfigureEndpointCommand. Please inspect disassembly for this OS build."
+        "Could not locate hook pattern in UsbDevice_SendConfigureEndpointCommand. "
+        "Please inspect disassembly for this OS build."
     )
 
 
@@ -177,10 +241,12 @@ def find_text_cave(data: bytearray, pe: pefile.PE, needed: int):
     sec_raw = text_sec.PointerToRawData
     sec_rva = text_sec.VirtualAddress
     raw_end = sec_raw + text_sec.SizeOfRawData
-    start_scan = (sec_raw + text_sec.Misc_VirtualSize + 15) & ~15
-    if start_scan + needed <= raw_end and all(b == 0 for b in data[start_scan : start_scan + needed]):
-        cave_rva = sec_rva + (start_scan - sec_raw)
-        return cave_rva, start_scan
+    for align in (16, 4):
+        start_scan = (sec_raw + text_sec.Misc_VirtualSize + align - 1) & ~(align - 1)
+        if start_scan + needed <= raw_end and all(b == 0 for b in data[start_scan : start_scan + needed]):
+            cave_rva = sec_rva + (start_scan - sec_raw)
+            return cave_rva, start_scan
+    start_scan = (sec_raw + text_sec.Misc_VirtualSize + 3) & ~3
     raise RuntimeError(
         f"Not enough trailing zero padding in .text (need {needed}B, have {raw_end - start_scan}B)"
     )
@@ -217,16 +283,16 @@ def main():
     print(f"[+] UsbDevice_SendConfigureEndpointCommand: seg={seg} off=0x{seg_off:x} -> RVA=0x{fn_rva:x}")
 
     data = bytearray(open(args.input, "rb").read())
-    hook_rva, hook_off, orig_insn = locate_hook_site(data, pe, fn_rva)
-    cave_rva, cave_off = find_text_cave(data, pe, len(CAVE_TEMPLATE))
+    hook_rva, hook_off, orig_insn, cave_template = locate_hook_site(data, pe, fn_rva)
+    cave_rva, cave_off = find_text_cave(data, pe, len(cave_template))
 
     image_base = pe.OPTIONAL_HEADER.ImageBase
     hook_va = image_base + hook_rva
     ret_va = hook_va + 4
     cave_va = image_base + cave_rva
-    print(f"[+] Hook VA=0x{hook_va:x} (orig=0x{orig_insn:08x}) -> Cave VA=0x{cave_va:x} ({len(CAVE_TEMPLATE)}B)")
+    print(f"[+] Hook VA=0x{hook_va:x} (orig=0x{orig_insn:08x}) -> Cave VA=0x{cave_va:x} ({len(cave_template)}B)")
 
-    cave = bytearray(CAVE_TEMPLATE)
+    cave = bytearray(cave_template)
     struct.pack_into("<I", cave, 0, orig_insn)
     cave[-4:] = encode_arm64_b(cave_va + len(cave) - 4, ret_va)
 

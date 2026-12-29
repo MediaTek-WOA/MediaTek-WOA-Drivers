@@ -344,6 +344,17 @@ typedef struct _MTKUFS_SRB_EXT {
     ULONG                     TotalLen;
 } MTKUFS_SRB_EXT;
 
+#define UFS_MAX_ALLOWED_RANGES 16u
+#define UFS_GPT_SECTOR_SIZE    4096u
+#define UFS_GPT_MAX_ENTRIES    128u
+#define UFS_GPT_ENTRY_SIZE     128u
+#define UFS_GPT_ENTRIES_BYTES  (UFS_GPT_MAX_ENTRIES * UFS_GPT_ENTRY_SIZE) /* 16384 = 4 sectors */
+
+typedef struct _UFS_LBA_RANGE {
+    uint64_t FirstLba;
+    uint64_t LastLba;
+} UFS_LBA_RANGE;
+
 typedef struct _MTKUFS_DEV_EXT {
     volatile void         *MmioBase;
     MTKUFS_DMA_REGION     *Dma;
@@ -355,6 +366,16 @@ typedef struct _MTKUFS_DEV_EXT {
     BOOLEAN                HwReady;
     BOOLEAN                ActiveUseBounce;
     BOOLEAN                ActiveIsRwBounce;
+    /* LUN2 Virtual GPT Filter & Hard Write Protection */
+    BOOLEAN                GptFilterValid;
+    uint32_t               AllowedCount;
+    UFS_LBA_RANGE          AllowedRanges[UFS_MAX_ALLOWED_RANGES];
+    uint64_t               GptBakHdrLba;
+    uint64_t               GptBakPeLba;
+    uint32_t               GptEntrySectors;
+    uint8_t                VirtPriHdr[UFS_GPT_SECTOR_SIZE];
+    uint8_t                VirtBakHdr[UFS_GPT_SECTOR_SIZE];
+    uint8_t                VirtEntries[UFS_GPT_ENTRIES_BYTES];
 } MTKUFS_DEV_EXT;
 
 /* Debug counters written at DIRQL/DISPATCH_LEVEL, read by PASSIVE_LEVEL klog thread */
@@ -381,6 +402,8 @@ static volatile uint32_t g_ufs_lba1_hi   = 0;
 static volatile uint32_t g_ufs_sgl_l0    = 0;
 static volatile uint32_t g_ufs_sgl_l1    = 0;
 static volatile uint32_t g_ufs_map_fail  = 0;
+static volatile uint32_t g_ufs_wp_cnt    = 0;
+static volatile uint32_t g_ufs_gpt_keep  = 0;
 static char              g_ufs_model[25] = {0};
 
 static VOID MtkUfsDbgLogThread(PVOID Context)
@@ -398,6 +421,8 @@ static VOID MtkUfsDbgLogThread(PVOID Context)
         p = mtk_append_str(p, " ml="); p = mtk_append_hex(p, g_ufs_sgl_maxl, 4);
         p = mtk_append_str(p, " sf="); p = mtk_append_hex(p, g_ufs_sgl_fail, 2);
         p = mtk_append_str(p, " mf="); p = mtk_append_hex(p, g_ufs_map_fail, 2);
+        p = mtk_append_str(p, " gk="); p = mtk_append_hex(p, g_ufs_gpt_keep, 2);
+        p = mtk_append_str(p, " wp="); p = mtk_append_hex(p, g_ufs_wp_cnt, 2);
         p = mtk_append_str(p, " ok="); p = mtk_append_hex(p, g_ufs_r_ok, 2);
         p = mtk_append_str(p, " l0="); p = mtk_append_hex(p, g_ufs_sgl_l0, 4);
         p = mtk_append_str(p, " l1="); p = mtk_append_hex(p, g_ufs_sgl_l1, 4);
@@ -604,6 +629,256 @@ static ULONG MtkUfsFindAdapter(
     return SP_RETURN_FOUND;
 }
 
+/* ---- LUN2 Virtual GPT Filter & Hard Write Protection ---- */
+
+static uint32_t gpt_crc32(const uint8_t *buf, uint32_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+static BOOLEAN guid_eq(const uint8_t *a, const uint8_t *b)
+{
+    for (int i = 0; i < 16; i++) {
+        if (a[i] != b[i]) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN ascii_streq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (*a != *b) return FALSE;
+        a++; b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static BOOLEAN gpt_entry_is_windows(const uint8_t *ent)
+{
+    /* EFI System Partition: C12A7328-F81F-11D2-BA4B-00A0C93EC93B */
+    static const uint8_t kEspGuid[16] = {
+        0x28,0x73,0x2A,0xC1, 0x1F,0xF8, 0xD2,0x11,
+        0xBA,0x4B, 0x00,0xA0,0xC9,0x3E,0xC9,0x3B
+    };
+    /* Microsoft Reserved (MSR): E3C9E316-0B5C-4DB8-817D-F92DF00215AE */
+    static const uint8_t kMsrGuid[16] = {
+        0x16,0xE3,0xC9,0xE3, 0x5C,0x0B, 0xB8,0x4D,
+        0x81,0x7D, 0xF9,0x2D,0xF0,0x02,0x15,0xAE
+    };
+    /* Windows Recovery (WinRE): DE94BBA4-06D1-4D40-A16A-BFD50179D6AC */
+    static const uint8_t kWinReGuid[16] = {
+        0xA4,0xBB,0x94,0xDE, 0xD1,0x06, 0x40,0x4D,
+        0xA1,0x6A, 0xBF,0xD5,0x01,0x79,0xD6,0xAC
+    };
+
+    if (guid_eq(ent, kEspGuid) || guid_eq(ent, kMsrGuid) || guid_eq(ent, kWinReGuid)) {
+        return TRUE;
+    }
+
+    /* Extract UTF-16LE partition name (bytes 56..127 -> up to 36 chars) as lowercase ASCII */
+    char name[40];
+    int nlen = 0;
+    for (int i = 0; i < 36; i++) {
+        uint16_t ch = (uint16_t)ent[56 + i * 2] | ((uint16_t)ent[57 + i * 2] << 8);
+        if (ch == 0) break;
+        if (ch >= 'A' && ch <= 'Z') ch = (uint16_t)(ch + ('a' - 'A'));
+        name[nlen++] = (ch < 0x80) ? (char)ch : '?';
+    }
+    name[nlen] = '\0';
+
+    if (ascii_streq(name, "win") ||
+        ascii_streq(name, "windows") ||
+        ascii_streq(name, "esp") ||
+        ascii_streq(name, "efi") ||
+        ascii_streq(name, "winpe") ||
+        ascii_streq(name, "pe") ||
+        ascii_streq(name, "woa") ||
+        ascii_streq(name, "sharedspace") ||
+        ascii_streq(name, "windata") ||
+        ascii_streq(name, "win_data"))
+    {
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN MtkUfsSyncReadLun2(MTKUFS_DEV_EXT *ext, uint32_t lba, uint16_t blocks)
+{
+    uint32_t xfer_len = (uint32_t)blocks * UFS_GPT_SECTOR_SIZE;
+    if (xfer_len == 0 || xfer_len > UFS_BOUNCE_SIZE) return FALSE;
+
+    uint8_t *cmd = ext->Dma->cmd_upiu;
+    zero_mem(cmd, 32);
+    zero_mem(ext->Dma->resp_upiu, 64);
+    zero_mem(ext->Dma->bounce, xfer_len);
+
+    ext->TaskTag++;
+    if (ext->TaskTag == 0) ext->TaskTag = 1;
+
+    cmd[0] = 0x01; /* Command UPIU */
+    cmd[1] = 0x40; /* READ */
+    cmd[2] = 2u;   /* Physical LUN 2 */
+    cmd[3] = ext->TaskTag;
+    *(uint32_t *)&cmd[12] = bswap32(xfer_len);
+    cmd[16] = 0x28; /* READ(10) */
+    cmd[18] = (uint8_t)(lba >> 24);
+    cmd[19] = (uint8_t)(lba >> 16);
+    cmd[20] = (uint8_t)(lba >> 8);
+    cmd[21] = (uint8_t)(lba);
+    cmd[23] = (uint8_t)(blocks >> 8);
+    cmd[24] = (uint8_t)(blocks);
+
+    uint64_t bounce_pa = (uint64_t)ext->DmaPhys.QuadPart + offsetof(MTKUFS_DMA_REGION, bounce);
+    ext->Dma->prdt[0].base_lo  = (uint32_t)(bounce_pa & 0xFFFFFFFFu);
+    ext->Dma->prdt[0].base_hi  = (uint32_t)(bounce_pa >> 32);
+    ext->Dma->prdt[0].reserved = 0;
+    ext->Dma->prdt[0].size     = xfer_len - 1u;
+
+    uint64_t ucd_pa = (uint64_t)ext->DmaPhys.QuadPart + offsetof(MTKUFS_DMA_REGION, cmd_upiu);
+    UTP_TRANSFER_REQ_DESC *utrd = &ext->Dma->utrl[0];
+    zero_mem(utrd, sizeof(*utrd));
+    utrd->dw0           = (1u << 28) | (2u << 25); /* UFS Storage | Device->Sys | polled */
+    utrd->ocs           = 0x0Fu;
+    utrd->ucd_base_lo   = (uint32_t)(ucd_pa & 0xFFFFFFFFu);
+    utrd->ucd_base_hi   = (uint32_t)(ucd_pa >> 32);
+    utrd->resp_upiu_len = (uint16_t)(UFS_RESP_UPIU_LEN / 4);
+    utrd->resp_upiu_off = (uint16_t)(UFS_RESP_UPIU_OFF / 4);
+    utrd->prdt_len      = 1;
+    utrd->prdt_off      = (uint16_t)(UFS_PRDT_OFF / 4);
+
+    dsb_sy();
+    mmio_write32(ext->MmioBase, UFSHCI_REG_UTRLDBR, 1u);
+
+    for (uint32_t t = 0; t < 20000; t++) {
+        if ((mmio_read32(ext->MmioBase, UFSHCI_REG_UTRLDBR) & 1u) == 0) {
+            mmio_write32(ext->MmioBase, UFSHCI_REG_IS, 0xFFFFFFFFu);
+            dmb_sy();
+            return ((utrd->ocs & 0xFFu) == 0 && ext->Dma->resp_upiu[6] == 0 && ext->Dma->resp_upiu[7] == 0);
+        }
+        StorPortStallExecution(10);
+    }
+    mmio_write32(ext->MmioBase, UFSHCI_REG_UTRLCLR, 0u);
+    return FALSE;
+}
+
+static void MtkUfsBuildGptFilter(MTKUFS_DEV_EXT *ext)
+{
+    ext->GptFilterValid = FALSE;
+    ext->AllowedCount = 0;
+
+    /* Read LBA 1 (Primary GPT Header) + LBA 2..5 (128 x 128B entries = 16 KB) */
+    if (!MtkUfsSyncReadLun2(ext, 1u, 5u)) {
+        return;
+    }
+
+    const uint8_t *hdr = ext->Dma->bounce;
+    if (!(hdr[0] == 'E' && hdr[1] == 'F' && hdr[2] == 'I' && hdr[3] == ' ' &&
+          hdr[4] == 'P' && hdr[5] == 'A' && hdr[6] == 'R' && hdr[7] == 'T'))
+    {
+        return;
+    }
+
+    uint32_t hdr_size  = *(const uint32_t *)(hdr + 12);
+    uint64_t my_lba    = *(const uint64_t *)(hdr + 24);
+    uint64_t alt_lba   = *(const uint64_t *)(hdr + 32);
+    uint64_t pe_lba    = *(const uint64_t *)(hdr + 72);
+    uint32_t num_ent   = *(const uint32_t *)(hdr + 80);
+    uint32_t ent_size  = *(const uint32_t *)(hdr + 84);
+
+    if (hdr_size < 92 || hdr_size > 512 || my_lba != 1ULL || pe_lba != 2ULL ||
+        ent_size != UFS_GPT_ENTRY_SIZE || num_ent == 0 || num_ent > UFS_GPT_MAX_ENTRIES ||
+        alt_lba <= 34ULL)
+    {
+        return;
+    }
+
+    copy_mem(ext->VirtPriHdr, hdr, UFS_GPT_SECTOR_SIZE);
+    zero_mem(ext->VirtEntries, UFS_GPT_ENTRIES_BYTES);
+
+    /* Linux Filesystem Data GUID: 0FC63DAF-8483-4772-8E79-3D69D8477DE4
+     * Windows never mounts or assigns drive letters to this type, while keeping
+     * exact GPT partition numbering (so win stays Partition 88 for winload->ntoskrnl!). */
+    static const uint8_t kLinuxFsGuid[16] = {
+        0xAF,0x3D,0xC6,0x0F, 0x83,0x84, 0x72,0x47,
+        0x8E,0x79, 0x3D,0x69, 0xD8,0x47, 0x7D,0xE4
+    };
+
+    const uint8_t *src_entries = ext->Dma->bounce + UFS_GPT_SECTOR_SIZE;
+    for (uint32_t i = 0; i < num_ent; i++) {
+        const uint8_t *ent = src_entries + i * UFS_GPT_ENTRY_SIZE;
+        uint8_t *dst = ext->VirtEntries + i * UFS_GPT_ENTRY_SIZE;
+        uint64_t flba = *(const uint64_t *)(ent + 32);
+        uint64_t llba = *(const uint64_t *)(ent + 40);
+        if (flba == 0 && llba == 0) continue;
+
+        copy_mem(dst, ent, UFS_GPT_ENTRY_SIZE);
+        if (gpt_entry_is_windows(ent)) {
+            if (ext->AllowedCount < UFS_MAX_ALLOWED_RANGES) {
+                ext->AllowedRanges[ext->AllowedCount].FirstLba = flba;
+                ext->AllowedRanges[ext->AllowedCount].LastLba  = llba;
+                ext->AllowedCount++;
+            }
+        } else {
+            /* Mask non-Windows/Android/baseband partitions: keep slot/numbering intact,
+             * change Type GUID to Linux FS + set READ_ONLY | HIDDEN | NO_DRIVE_LETTER. */
+            copy_mem(dst, kLinuxFsGuid, 16);
+            uint64_t attr = *(uint64_t *)(dst + 48);
+            attr |= (1ULL << 60) | (1ULL << 62) | (1ULL << 63);
+            *(uint64_t *)(dst + 48) = attr;
+        }
+    }
+
+    /* Safety fallback: if no Windows/ESP partitions matched, do not filter! */
+    if (ext->AllowedCount == 0) {
+        return;
+    }
+
+    uint32_t entries_bytes = num_ent * UFS_GPT_ENTRY_SIZE;
+    uint32_t entry_sectors = (entries_bytes + UFS_GPT_SECTOR_SIZE - 1u) / UFS_GPT_SECTOR_SIZE;
+    uint32_t new_pe_crc    = gpt_crc32(ext->VirtEntries, entries_bytes);
+
+    /* Update Primary GPT Header CRCs */
+    *(uint32_t *)(ext->VirtPriHdr + 88) = new_pe_crc;
+    *(uint32_t *)(ext->VirtPriHdr + 16) = 0;
+    *(uint32_t *)(ext->VirtPriHdr + 16) = gpt_crc32(ext->VirtPriHdr, hdr_size);
+
+    /* Construct matching Backup GPT Header at alt_lba */
+    copy_mem(ext->VirtBakHdr, ext->VirtPriHdr, UFS_GPT_SECTOR_SIZE);
+    *(uint64_t *)(ext->VirtBakHdr + 24) = alt_lba;                 /* MyLBA */
+    *(uint64_t *)(ext->VirtBakHdr + 32) = 1ULL;                    /* AlternateLBA */
+    *(uint64_t *)(ext->VirtBakHdr + 72) = alt_lba - entry_sectors; /* PartitionEntryLBA */
+    *(uint32_t *)(ext->VirtBakHdr + 88) = new_pe_crc;
+    *(uint32_t *)(ext->VirtBakHdr + 16) = 0;
+    *(uint32_t *)(ext->VirtBakHdr + 16) = gpt_crc32(ext->VirtBakHdr, hdr_size);
+
+    ext->GptBakHdrLba    = alt_lba;
+    ext->GptBakPeLba     = alt_lba - entry_sectors;
+    ext->GptEntrySectors = entry_sectors;
+    ext->GptFilterValid  = TRUE;
+    g_ufs_gpt_keep       = ext->AllowedCount;
+}
+
+static BOOLEAN MtkUfsIsWriteAllowed(const MTKUFS_DEV_EXT *ext, uint64_t lba, uint32_t cnt)
+{
+    if (!ext->GptFilterValid) return TRUE;
+    if (cnt == 0) return TRUE;
+    uint64_t end_lba = lba + (uint64_t)cnt - 1ULL;
+    if (end_lba < lba) return FALSE; /* overflow */
+    for (uint32_t i = 0; i < ext->AllowedCount; i++) {
+        if (lba >= ext->AllowedRanges[i].FirstLba && end_lba <= ext->AllowedRanges[i].LastLba) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static BOOLEAN MtkUfsInitialize(PVOID HwDeviceExtension)
 {
     MTKUFS_DEV_EXT *ext = (MTKUFS_DEV_EXT *)HwDeviceExtension;
@@ -636,6 +911,9 @@ static BOOLEAN MtkUfsInitialize(PVOID HwDeviceExtension)
     mmio_write32(base, UFSHCI_REG_UTRLRSR, 1);
     mmio_write32(base, UFSHCI_REG_UTMRLRSR, 1);
 
+    /* Build LUN2 Virtual GPT Filter & Hard Write Protection before enabling IRQs */
+    MtkUfsBuildGptFilter(ext);
+
     /* Enable UTP Transfer Request Completion interrupt */
     mmio_write32(base, UFSHCI_REG_IE, UFSHCI_IS_UTRCS);
 
@@ -657,6 +935,36 @@ static VOID MtkUfsCompleteDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgu
             srb->DataTransferLength > 0 &&
             srb->DataTransferLength <= srbExt->TotalLen)
         {
+            /* Overlay Virtual Filtered GPT sectors on READ(10/16) so Windows only sees ESP + Win */
+            if (ext->GptFilterValid && (srb->Cdb[0] == 0x28u || srb->Cdb[0] == 0x88u)) {
+                uint64_t rd_lba = 0;
+                uint32_t rd_cnt = 0;
+                if (srb->Cdb[0] == 0x28u && srb->CdbLength >= 10) {
+                    rd_lba = (uint64_t)bswap32(*(const uint32_t *)&srb->Cdb[2]);
+                    rd_cnt = ((uint32_t)srb->Cdb[7] << 8) | srb->Cdb[8];
+                } else if (srb->Cdb[0] == 0x88u && srb->CdbLength >= 16) {
+                    rd_lba = bswap64(*(const uint64_t *)&srb->Cdb[2]);
+                    rd_cnt = bswap32(*(const uint32_t *)&srb->Cdb[10]);
+                }
+                for (uint32_t k = 0; k < rd_cnt; k++) {
+                    ULONG byte_off = k * UFS_GPT_SECTOR_SIZE;
+                    if (byte_off + UFS_GPT_SECTOR_SIZE > srb->DataTransferLength) break;
+                    uint64_t sec = rd_lba + (uint64_t)k;
+                    if (sec == 1ULL) {
+                        copy_mem(ext->Dma->bounce + byte_off, ext->VirtPriHdr, UFS_GPT_SECTOR_SIZE);
+                    } else if (sec >= 2ULL && sec < 2ULL + ext->GptEntrySectors) {
+                        copy_mem(ext->Dma->bounce + byte_off,
+                                 ext->VirtEntries + (uint32_t)(sec - 2ULL) * UFS_GPT_SECTOR_SIZE,
+                                 UFS_GPT_SECTOR_SIZE);
+                    } else if (sec >= ext->GptBakPeLba && sec < ext->GptBakPeLba + ext->GptEntrySectors) {
+                        copy_mem(ext->Dma->bounce + byte_off,
+                                 ext->VirtEntries + (uint32_t)(sec - ext->GptBakPeLba) * UFS_GPT_SECTOR_SIZE,
+                                 UFS_GPT_SECTOR_SIZE);
+                    } else if (sec == ext->GptBakHdrLba) {
+                        copy_mem(ext->Dma->bounce + byte_off, ext->VirtBakHdr, UFS_GPT_SECTOR_SIZE);
+                    }
+                }
+            }
             ULONG rem = srb->DataTransferLength;
             ULONG off = 0;
             for (ULONG i = 0; i < srbExt->SegCount && rem > 0; i++) {
@@ -921,6 +1229,32 @@ static BOOLEAN MtkUfsStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                 MtkUfsReleaseMappedVa(Srb);
                 Srb->ScsiStatus = SCSISTAT_GOOD;
                 Srb->SrbStatus  = SRB_STATUS_SUCCESS;
+                StorPortNotification(RequestComplete, ext, Srb);
+                StorPortNotification(NextRequest, ext);
+                return TRUE;
+            }
+            /* Hard LUN2 Partition Write Protection: block any write outside allowed ESP/Win ranges */
+            if (!MtkUfsIsWriteAllowed(ext, lba, cnt)) {
+                g_ufs_wp_cnt++;
+                DbgPrint("mtkufs: WRITE_PROTECT blocked lba=%llu cnt=%u\n",
+                         (unsigned long long)lba, cnt);
+                MtkUfsReleaseMappedVa(Srb);
+                Srb->ScsiStatus = SCSISTAT_CHECK_CONDITION;
+                Srb->SrbStatus  = SRB_STATUS_ERROR;
+                Srb->DataTransferLength = 0;
+                if (Srb->SenseInfoBuffer && Srb->SenseInfoBufferLength >= 18 &&
+                    !(Srb->SrbFlags & SRB_FLAGS_DISABLE_AUTOSENSE))
+                {
+                    uint8_t *sense = (uint8_t *)Srb->SenseInfoBuffer;
+                    zero_mem(sense, 18);
+                    sense[0]  = 0x70; /* Fixed format current error */
+                    sense[2]  = 0x07; /* Sense Key: DATA PROTECT */
+                    sense[7]  = 10;   /* Additional sense length */
+                    sense[12] = 0x27; /* ASC: WRITE PROTECTED */
+                    sense[13] = 0x00; /* ASCQ: 0 */
+                    Srb->SenseInfoBufferLength = 18;
+                    Srb->SrbStatus |= SRB_STATUS_AUTOSENSE_VALID;
+                }
                 StorPortNotification(RequestComplete, ext, Srb);
                 StorPortNotification(NextRequest, ext);
                 return TRUE;
