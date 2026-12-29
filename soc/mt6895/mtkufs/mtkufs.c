@@ -808,18 +808,23 @@ static BOOLEAN MtkUfsBuildIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                     g_ufs_sgl_l1 = sgl->List[1].Length;
                 }
             }
-            if (sgl && sgl->NumberOfElements == 1) {
-                ULONG len = sgl->List[0].Length;
-                if (len > 0 && len <= UFS_BOUNCE_SIZE && len >= Srb->DataTransferLength) {
-                    PVOID va = MmMapIoSpace(sgl->List[0].PhysicalAddress, len, MmCached);
-                    if (va) {
-                        srbExt->MappedVa[0] = va;
-                        srbExt->MappedLen[0] = len;
-                        srbExt->SegCount = 1;
-                        srbExt->TotalLen = len;
-                    } else {
-                        g_ufs_map_fail++;
-                    }
+            if (sgl && sgl->NumberOfElements > 0 && sgl->NumberOfElements <= UFS_MAX_BOUNCE_SEGS) {
+                ULONG total = 0;
+                BOOLEAN ok = TRUE;
+                for (ULONG i = 0; i < sgl->NumberOfElements; i++) {
+                    ULONG len = sgl->List[i].Length;
+                    if (len == 0 || total + len > UFS_BOUNCE_SIZE) { ok = FALSE; break; }
+                    PVOID va = MmMapIoSpace(sgl->List[i].PhysicalAddress, len, MmCached);
+                    if (!va) { ok = FALSE; g_ufs_map_fail++; break; }
+                    srbExt->MappedVa[i] = va;
+                    srbExt->MappedLen[i] = len;
+                    srbExt->SegCount++;
+                    total += len;
+                }
+                if (ok && total >= Srb->DataTransferLength) {
+                    srbExt->TotalLen = total;
+                } else {
+                    MtkUfsReleaseMappedVa(Srb);
                 }
             }
         }
