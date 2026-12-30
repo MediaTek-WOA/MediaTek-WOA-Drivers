@@ -21,7 +21,7 @@ LDFLAGS := /machine:arm64 /subsystem:native,10.00 /osversion:10.00 /driver:wdm \
 
 all: mt6895 yuechu rubens
 
-mt6895: $(OUTDIR)/mtkufs.sys $(OUTDIR)/mtkkeys.sys $(OUTDIR)/mtkmali.sys
+mt6895: $(OUTDIR)/mtkufs.sys $(OUTDIR)/mtkkeys.sys $(OUTDIR)/mtkmali.sys $(OUTDIR)/mtkmali_test.exe
 yuechu: $(OUTDIR)/syna3907.sys $(OUTDIR)/mtkbat.sys
 rubens: $(OUTDIR)/rubens/mtkbat.sys $(OUTDIR)/rubens/mtkkeys.sys $(OUTDIR)/rubens/stfts.sys
 
@@ -47,11 +47,23 @@ $(OUTDIR)/mtkkeys.obj: soc/mt6895/mtkkeys/mtkkeys.c common/include/win_wdm.h | $
 $(OUTDIR)/mtkkeys.sys: $(OUTDIR)/mtkkeys.obj
 	$(LD) $(LDFLAGS) $< $(LIBDIR)/hidclass.lib $(LIBDIR)/ntoskrnl.lib /out:$@
 
-$(OUTDIR)/mtkmali.obj: soc/mt6895/mtkmali/mtkmali.c common/include/win_wdm.h | $(OUTDIR)
+$(OUTDIR)/mtkmali.obj: soc/mt6895/mtkmali/mtkmali.c soc/mt6895/mtkmali/mtkmali_uapi.h common/include/win_wdm.h | $(OUTDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(OUTDIR)/mtkmali.sys: $(OUTDIR)/mtkmali.obj
 	$(LD) $(LDFLAGS) $< $(LIBDIR)/ntoskrnl.lib /out:$@
+
+$(OUTDIR)/kernel32.lib: soc/mt6895/mtkmali/mtkmali_test.def | $(OUTDIR)
+	llvm-dlltool -m arm64 -k -d $< -l $@
+
+$(OUTDIR)/mtkmali_test.obj: soc/mt6895/mtkmali/mtkmali_test.c soc/mt6895/mtkmali/mtkmali_uapi.h | $(OUTDIR)
+	clang --target=aarch64-pc-windows-msvc -std=c11 -O2 -Wall -Wextra \
+	      -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+	      -c $< -o $@
+
+$(OUTDIR)/mtkmali_test.exe: $(OUTDIR)/mtkmali_test.obj $(OUTDIR)/kernel32.lib
+	lld-link /machine:arm64 /subsystem:console /entry:mainCRTStartup /nodefaultlib \
+	         /out:$@ $< $(OUTDIR)/kernel32.lib
 
 $(OUTDIR)/syna3907.obj: devices/xiaomi/yuechu/syna3907/syna3907.c common/include/win_wdm.h | $(OUTDIR)
 	$(CC) $(CFLAGS) -c $< -o $@

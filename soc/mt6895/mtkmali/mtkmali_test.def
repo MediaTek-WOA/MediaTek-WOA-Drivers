@@ -1,0 +1,9 @@
+LIBRARY kernel32.dll
+EXPORTS
+CreateFileW
+DeviceIoControl
+CloseHandle
+GetStdHandle
+WriteFile
+GetLastError
+ExitProcess
