@@ -1,0 +1,20 @@
+Redmi Pad (yunluo, MT6789) / Windows ARM64 实验驱动
+
+仅用于有独立恢复手段的测试设备。驱动会实际操作 PMIC、GPU 及充电控制器，尚未通过 Windows 实机验证，可能出现启动失败、死机或电源异常。先保存能启动的固件与 Windows 恢复途径。不要无人值守充电。没有可用恢复途径时请勿安装。
+
+配套固件：Mu-yunluo.img（请使用本次同批次固件；旧 DSDT 缺少 GPU 和 I²C 时钟资源）。
+基线：Windows ARM64 19041，KMDF 1.15、WDDM 2.7；不是跨版本实机认证。
+签名：沿用之前 NT36523/UFS 的本地开发测试证书，SHA-1 EDE59505DE3DD779ED049E2A07F3261AE9A771F8。仅包含公钥证书。须在已信任该证书并允许测试驱动的系统上验证；非微软生产签名。没有修改系统信任设置。
+
+在设备管理器中逐一验证，不要一次导入整个仓库。保留原有 UFS、NT36523 和系统显示输出：
+1. keys/yunluo_keys.inf：ACPI\YUNB0001，按键和 PMIC 服务。确认设备正常启动，先验证音量键。
+2. power/yunluo_power.inf：ACPI\YBAT0001，电量计与 I²C0/5 充电管理。依赖 keys。电量是估算值；未实现快充协商或完整热策略。
+3. mali/yunluomali.inf：ACPI\ARMG0057，依赖 keys。不要同时安装 yunluodod。只接管 GPU 渲染，不接管当前屏幕、面板或 GOP；不提供 Direct3D/Vulkan 系统运行时。使用保守的参考时钟，不启用 DVFS。
+
+确认各设备状态后，在 Windows ARM64 的 gpu-tests 目录依次执行（保持 DLL 与 EXE 同目录）：
+  .\yunluo-jm.exe
+  .\yunluo-triangle.exe
+第一个测试应返回 GPU ID 90930010、shader mask 5、两个 JM status 1、输出 0，且保护值不变。失败则停止，不继续提交后续作业。
+第二个测试在计算着色器上清屏并绘制两个三角形，读回离屏 BGRA8 表面，逐像素比对并检查行尾保护区。成功会输出三轮计数和 PASS，不会显示窗口。两个测试都没有软件渲染后备路径。通过也不代表 DWM、Direct3D 或游戏已获得加速。
+
+出现问题时保留设备管理器的错误代码、两个程序的完整输出与 Windows\INF\setupapi.dev.log 相关设备段。先停用出现问题的设备。停用或移除 keys 之前必须先停用 GPU 和电池驱动。不要替换原 UFS 或触控包。

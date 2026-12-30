@@ -1,0 +1,51 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+DriverVer   = 12/30/2026,1.0.0.0
+CatalogFile = yunluo_i2c.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Yunluo,NTARM64.10.0...19041
+
+[Yunluo.NTARM64.10.0...19041]
+%Controller% = Install, ACPI\YUNI0001
+
+[DestinationDirs]
+DriverCopy = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,
+
+[SourceDisksFiles]
+yunluo_i2c.sys = 1
+
+[Install.NT]
+CopyFiles = DriverCopy
+
+[DriverCopy]
+yunluo_i2c.sys
+
+[Install.NT.Services]
+AddService = yunluo_i2c,0x00000002,Service
+
+[Service]
+DisplayName   = %Controller%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\yunluo_i2c.sys
+
+[Install.NT.Wdf]
+KmdfService = yunluo_i2c,Framework
+
+[Framework]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Provider   = "MediaTek WOA Community"
+Controller = "Redmi Pad (yunluo) MT6789 I2C Controller"
+Disk       = "Yunluo I2C driver"

@@ -1,0 +1,57 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature = "$WINDOWS NT$"
+Class = HIDClass
+ClassGuid = {745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
+Provider = %Provider%
+DriverVer = 12/30/2026,0.1.0.0
+CatalogFile = yunluo_keys.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64.10.0...19041
+
+[Models.NTarm64.10.0...19041]
+%Buttons% = Keys, ACPI\YUNB0001
+%Buttons% = Keys, ACPI\VEN_YUNB&DEV_0001
+
+[SourceDisksNames]
+1 = %Buttons%
+
+[SourceDisksFiles]
+yunluo_keys.sys = 1
+
+[DestinationDirs]
+DriverFiles = 13
+
+[Keys.NT]
+CopyFiles = DriverFiles
+
+[DriverFiles]
+yunluo_keys.sys
+
+[Keys.NT.HW]
+AddReg = VhfFilter
+
+[VhfFilter]
+HKR,,LowerFilters,0x00010008,"vhf"
+
+[Keys.NT.Wdf]
+KmdfService = yunluo_keys, KeysWdf
+
+[KeysWdf]
+KmdfLibraryVersion = 1.15
+
+[Keys.NT.Services]
+AddService = yunluo_keys, 0x00000002, KeysService
+
+[KeysService]
+DisplayName = %Buttons%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\yunluo_keys.sys
+
+[Strings]
+Provider = "MediaTek-WOA"
+Buttons = "Redmi Pad (yunluo) Power and Volume Buttons"

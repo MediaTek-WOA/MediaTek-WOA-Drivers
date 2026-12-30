@@ -1,0 +1,36 @@
+yunluo Mali-G57 MC2 RainBuyaowole 0.3.0.4 — 默认开机加载驱动包（无需 dryrun/授权）
+
+旧 0.2.7.1 的显示切换会黑屏。不要再启用 yunluomali，不要安装 yunluodod，也不要重新导入旧包。先确认不启用旧 GPU 驱动时可以进桌面、YUNB0001 按键驱动正常、仍能通过 USB 大容量模式或 WinPE 恢复。不要把这个诊断包注入启动镜像。保留可用的 UFS 和触控驱动。
+
+测试条件：Windows ARM64 19041 或更高、最新 yunluo GPU ACPI 资源和 YBTN 电源服务，系统已信任以前的开发测试证书并允许测试签名。检查日期：现场系统曾显示 2024 年，旧测试证书的有效期从 2026-10-30 11:53:57 UTC 开始。不要忽略 Windows 的签名、文件被篡改或散列错误；若出现请停止并保留 setupapi.dev.log。
+
+使用方法（每次只尝试一次）
+1. 将包内容放到 C:\yunluo-mali-trace-0304\，确认该目录直接包含 mali、gpu-tests、yunluo-watch.exe。旧 yunluomali 服务保持禁用。
+2. 双击配套桌面脚本 AutoTest-GPU-0304.cmd 并同意提权。0.3.0.4 已移除 300 秒易失租约与 --arm 授权门禁，开机自动加载。
+3. 仅更新 ACPI\ARMG0057\0，核实版本 0.3.0.4、服务 yunluomali_trace 及 DriverStore DLL 哈希。任何校验失败都应停止测试。
+4. 若黑屏，先等约 30 秒让观察器落盘。在有恢复手段的情况下再关机进入大容量模式，取回下列文件。不要连续重装；不保证 Windows 一定恢复屏幕，也不会自动卸载驱动。
+5. 设备和 DLL/SYS 哈希通过后先显示 3 秒橙蓝色块，记录当前主表面的颜色计数，再分别在 Mali 私有和共享 BGRA 纹理上做 D3D11 清屏、绘制及采样回读。看不见屏幕也无需操作。桌面日志中的 [SCAN] 是扫描输出取样，[GPU] 是 GPU 回读；两者都不能单独证明面板实际发光。
+
+采集（主日志是纯文本，UTC 时间）
+  %USERPROFILE%\Desktop\gpu-test-0304.log
+  C:\Windows\System32\LogFiles\YunluoUmd-0304.log
+  C:\Windows\System32\winevt\Logs\Application.evtx
+  C:\Windows\System32\LogFiles\YunluoMali-0272.log
+  C:\Windows\System32\LogFiles\YunluoDisplay-0272.log
+  C:\Windows\INF\setupapi.dev.log
+  C:\Windows\System32\winevt\Logs\Microsoft-Windows-DxgKrnl-Admin.evtx
+  C:\Windows\System32\winevt\Logs\Microsoft-Windows-Kernel-PnP%4Configuration.evtx
+  C:\Windows\System32\winevt\Logs\Microsoft-Windows-Kernel-PnP%4Device Management.evtx
+  C:\Windows\System32\winevt\Logs\Microsoft-Windows-CodeIntegrity%4Operational.evtx
+  C:\Windows\System32\winevt\Logs\System.evtx
+
+列含义：status 和 a/b/c 均为十六进制，# 序列号按本次加载计数。00000103 是正在执行，不代表错误。高频日志采样限额 768，单次最多 4096 条，避免耗尽内存或填满磁盘。异步线程使用直写文件；瞬间硬死机仍可能丢失队尾。
+- 仅有 Observer 标头：检查新服务是否被系统加载、CodeIntegrity、授权过期、观察器输出、System 中 0272xxxx 错误，不能认定是供电问题。
+- Trace.BootLoad → MaliStartDriverEntry → DxgkInitialize → DDI.Add → DDI.Start。Start.exit a/b/c 为显示源数、子设备数、GPU_ID；本机显示和渲染模式预期为 1/1/90930010。
+- Resource.Memory: 序号、MMIO 基址、长度；Resource.Interrupt: 序号、转换后向量、标志；Resource.Summary: 资源位图、GPU 主 BAR 数、中断数。预期 fff/1/5。
+- Broker.IoGetDeviceInterfaces: 可选旧代理。若无实例且类不存在，保留原始错误并记录 OptionalClassAbsent，而不是误判为必需 PMIC 缺失。
+- PMIC.*: a 为操作，0 表示释放，1 表示申请。分别记录接口枚举、设备打开、内部 IOCTL 和最终完成状态。此处的缺失、超时或错误不会视为成功。
+- SPM.BeforePower: 两个状态字、域掩码。MMIO.Write: 资源号、偏移、写值；MMIO.Ack: 资源号<<16 | 偏移、实测值、轮询数；NoAck/Expected: 实测、掩码和期望值。资源号 0=GPU，1=MFG_TOP，2/3=SPM 状态/控制，4/5=时钟 UPDATE/MUX，6=PLL，7..9=保护状态，10/11=保护开关。
+- Clock.Selected: Hz、时钟选择；GPU.FirstRead.id: 实测与期望 GPU ID；GPU.Present: 着色器、L2、tiler 掩码。GPU.Read/Write 仅复用原有安全访问。
+- DDI.QueryAdapterInfo: 查询类型、输入、输出长度。部分可选查询允许返回不支持。需要结合 DDI.Start.exit、卸载、DxgKrnl 和外部观察器时序分析。DDI.Start.exit 成功后出现的 DxgKrnl 549 不能简单归为某个寄存器失败。
+- JM.Queue/Interrupt/MmuFault、TDR、SetPower、Stop、Remove、Unload 为提交、故障和反向释放路径。显示观察器另记 PnP 服务名、问题码、ProblemStatus 查询结果、活动显示路径/LUID 和桌面几何。

@@ -1,0 +1,46 @@
+; yunluo only. WDDM display-only miniport, not a Mali render driver.
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/30/2026,0.1.0.0
+CatalogFile=yunluodod.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Devices,NTarm64.10.0...19041
+
+[Devices.NTarm64.10.0...19041]
+%Description%=Yunluo,ACPI\ARMG0057
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+yunluodod.sys=1
+
+[Yunluo.NT]
+FeatureScore=F9
+CopyFiles=DriverFiles
+
+[DriverFiles]
+yunluodod.sys
+
+[Yunluo.NT.Services]
+AddService=yunluodod,0x00000002,DisplayService
+
+[DisplayService]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\yunluodod.sys
+
+[Strings]
+Provider="MediaTek WOA Community"
+Description="Yunluo UEFI Display (WDDM Display-Only)"
+Disk="Yunluo Display Driver"

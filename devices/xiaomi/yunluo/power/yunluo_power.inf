@@ -1,0 +1,51 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Battery
+ClassGuid = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider = %Provider%
+DriverVer = 12/30/2026,0.1.0.0
+CatalogFile = yunluo_power.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64.10.0...19041
+
+[Models.NTarm64.10.0...19041]
+%Battery% = Power, ACPI\YBAT0001
+%Battery% = Power, ACPI\VEN_YBAT&DEV_0001
+
+[SourceDisksNames]
+1 = %Battery%
+
+[SourceDisksFiles]
+yunluo_power.sys = 1
+
+[DestinationDirs]
+DriverFiles = 13
+
+[Power.NT]
+CopyFiles = DriverFiles
+
+[DriverFiles]
+yunluo_power.sys
+
+[Power.NT.Services]
+AddService = yunluo_power, 0x00000002, PowerService
+
+[PowerService]
+DisplayName = %Battery%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\yunluo_power.sys
+
+[Power.NT.Wdf]
+KmdfService = yunluo_power, Framework
+
+[Framework]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+Provider = "MediaTek-WOA"
+Battery = "Redmi Pad (yunluo) Battery and BQ25890 Charger"

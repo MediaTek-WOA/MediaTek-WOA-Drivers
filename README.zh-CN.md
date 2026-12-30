@@ -26,8 +26,16 @@ soc/
 
 devices/
 └── xiaomi/
-    ├── yunluo/                  # Redmi Pad
-    │   └── nt36523/             # Novatek GPIO SPI 触摸屏
+    ├── yunluo/                  # Redmi Pad (MT6789)
+    │   ├── nt36523/             # Novatek GPIO SPI 触摸屏
+    │   ├── mali/                # Mali-G57 MC2 WDDM KMD（yunluomali_trace）、显示驱动与测试工具
+    │   ├── gpu/                 # 旧版实验性 DOD 驱动（yunluodod）
+    │   ├── keys/                # PMIC 与电源/音量按键服务（YUNB0001）
+    │   ├── power/               # 电量计与 I2C0/5 充电管理（YBAT0001）
+    │   ├── i2c/                 # MT6789 I2C 控制器（YUNI0001）
+    │   ├── connectivity/        # 实验性 BTIF / 连接传输层
+    │   ├── package.py           # 打包与签名辅助脚本
+    │   └── TESTING.txt          # 实机测试与安全说明
     ├── yuechu/                  # Xiaomi Civi 3 设备特有外设
     │   ├── syna3907/            # Synaptics S3907 SPI2 TCM 触摸屏 HID 迷你端口
     │   └── mtkbat/              # TI BQ28Z610 电量计 + MT6375 充电/OTG
@@ -43,6 +51,12 @@ devices/
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `soc/mt6789` | `ACPI\MTK0F01` | `yunluo_ufs.sys` | Redmi Pad UFS | MediaTek | r9（0.9.0.0）源码。LUN2 直通读写，LUN0/1 写入仅保存在内存中 |
 | `devices/xiaomi/yunluo` | `ACPI\YUNT0001` | `yunluo_touch_hid.sys` | NT36523 HID 触摸屏 | Novatek | v1.0.0.0 此前已在 WinPE 实机验证 |
+| `devices/xiaomi/yunluo/mali` | `ACPI\ARMG0057` | `yunluomali.sys`（搭配外部 `yunluo_mali_umd.dll`） | yunluo Mali-G57 MC2 RainBuyaowole（WDDM 2.7/2.9 + MT6789 显示） | ARM / MediaTek | `0.3.0.4` 源码（默认开机加载，已移除 dryrun/租约）。`0.3.0.2` 已首次点亮 Win11 桌面并通过 D3D11 回读与 ~89 Hz；`0.3.0.4` 修复了 `0.3.0.3` 的 `State.h` 崩溃。缺字与 60/90 Hz 切换仍在排查中。`mali/vendor/` 内第三方核心采用 MIT 许可（见 `mali/vendor/LICENSE/LICENSE`） |
+| `devices/xiaomi/yunluo/keys` | `ACPI\YUNB0001` | `yunluo_keys.sys` | Redmi Pad 按键与 PMIC 服务 | MediaTek / Community | `0.1.0.0` 源码（`yunluomali` 与 `yunluo_power` 依赖） |
+| `devices/xiaomi/yunluo/power` | `ACPI\YBAT0001` | `yunluo_power.sys` | Redmi Pad 电池与充电管理（I2C0/5） | Community | `0.1.0.0` 实验源码（依赖 `yunluo_keys`；未实现快充/完整热策略） |
+| `devices/xiaomi/yunluo/i2c` | `ACPI\YUNI0001` | `yunluo_i2c.sys` | Redmi Pad MT6789 I2C 控制器 | Community | `1.0.0.0` 实验源码 |
+| `devices/xiaomi/yunluo/gpu` | `ACPI\ARMG0057` | `yunluodod.sys` | Redmi Pad 仅显示驱动（旧版） | Community | `0.1.0.0` 实验源码；切勿与 `mali/yunluomali.inf` 同时安装 |
+| `devices/xiaomi/yunluo/connectivity` | — | KMDF 源码 | Redmi Pad BTIF / 连接传输层 | Community | 实验源码与主机测试 |
 | `soc/mt6895` | `ACPI\MTKU0001` | `mtkufs.sys` | MediaTek MT6895 UFS 3.1 Host Controller | MediaTek | 已启动；已枚举真实型号与 256 GB（`SAMSUNG KLUEG8UHGC-B0E1`）；单段 DMA 已验证 |
 | `soc/mt6895` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons | MediaTek | 正常可用（电源/音量键实机验证通过） |
 | `devices/xiaomi/yuechu` | `ACPI\SYNA3907` | `syna3907.sys` | Synaptics S3907 SPI Touchscreen | Synaptics | 已启动；SPI2 TCM Mode 3 通信已打通；触摸上报调试中 |
@@ -55,7 +69,7 @@ devices/
 
 ## 编译
 
-yunluo 源码使用 ARM64 WDK 26100 单独构建。触控依赖 KMDF 1.15，需自行提供由 yunluo L83 固件生成、定义了 `kNvtFw01` 的 `nt36523_fw01.h`。
+yunluo 源码使用 ARM64 WDK 26100 单独构建。触控依赖 KMDF 1.15，需自行提供由 yunluo L83 固件生成、定义了 `kNvtFw01` 的 `nt36523_fw01.h`。`devices/xiaomi/yunluo/mali` 通过 `devices/xiaomi/yunluo/package.py` 打包并使用 `yunluomali_trace` 服务（旧 `yunluomali` 服务保持禁用），需搭配仓库外 ARM64 Mesa Panfrost `d3d10umd` 编译产物（`yunluo_mali_umd.dll`）。安全与恢复说明见 `devices/xiaomi/yunluo/TESTING.txt` 与 `devices/xiaomi/yunluo/mali/TRACE.txt`。
 
 > **避坑提醒（KMDF / 错误 39 / 487）：** 切勿使用 LLVM `lld-link` 18/20 链接 KMDF 驱动（如 `yunluo_touch_hid.sys`）。WDK 的 `wdfdriverentry.lib`（`stub.obj`）包含 `.impcall`（`Imp_Call_V1`）元数据，旧版 `lld-link` 不会消费该节而会原样带入最终 `.sys`（且 `LoadConfig.DynamicValueRelocTable = 0`），导致 Windows 加载驱动时报错 **Code 39** / `sc start` **487**。请使用微软 ARM64 `link.exe`（MSVC Build Tools / EWDK 中的 `Hostx64\arm64\link.exe`）进行链接，并确认最终 `.sys` 节表中不包含 `.impcall`。
 
