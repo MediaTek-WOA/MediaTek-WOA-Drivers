@@ -1,0 +1,13 @@
+diff --git a/vulkaninfo/vulkaninfo.cpp b/vulkaninfo/vulkaninfo.cpp
+index df7ce02..c0f848a 100644
+--- a/vulkaninfo/vulkaninfo.cpp
++++ b/vulkaninfo/vulkaninfo.cpp
+@@ -1492,6 +1492,8 @@ int main(int argc, char **argv) {
+     _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+ 
+     if (ConsoleIsExclusive()) ConsoleEnlarge();
++#endif
++#if defined(_WIN32)
+     User32Handles local_user32_handles;
+     user32_handles = &local_user32_handles;
+     if (!local_user32_handles.load()) {

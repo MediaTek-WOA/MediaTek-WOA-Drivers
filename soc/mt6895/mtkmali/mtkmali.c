@@ -231,6 +231,8 @@ _Static_assert(sizeof(IO_DISCONNECT_INTERRUPT_PARAMETERS) == 16, "IO_DISCONNECT_
 #define REG_CSF_DOORBELL_STRIDE       0x10000U
 
 #define AS_COMMAND_UPDATE             1U
+#define AS_COMMAND_LOCK               2U
+#define AS_COMMAND_FLUSH_MEM          5U
 #define AS_STATUS_ACTIVE              0x1U
 #define AS_TRANSCFG_UNMAPPED          0x42000001ULL
 
@@ -493,11 +495,13 @@ _Static_assert(sizeof(MALI_CS_OUTPUT) == 0xD8, "CS output layout mismatch");
 #define MALI_MAX_PT       512U
 #define MALI_MAX_SECTIONS 16U
 
-#define MALI_MAX_BOS          64U
+#define MALI_MAX_BOS          512U
 #define MALI_MAX_VMS          7U
 #define MALI_MAX_GROUPS       8U
+#define MALI_MAX_HEAPS        8U
+#define MALI_MAX_HEAP_CHUNKS  64U
 #define MALI_UAPI_MAX_QUEUES  4U
-#define MALI_MAX_VM_MAPPINGS  32U
+#define MALI_MAX_VM_MAPPINGS  1024U
 #define MALI_MAX_SHARED_PAGES 256U
 #define MALI_SHARED_MASK_WORDS ((MALI_MAX_SHARED_PAGES + 63U) / 64U)
 #define MALI_VM_DEFAULT_USER_RANGE (1ULL << 47)
@@ -518,6 +522,7 @@ typedef struct _MALI_MEM {
     UINT64             Pa;
     SIZE_T             Size;
     MEMORY_CACHING_TYPE Cache;
+    PMDL               Mdl; /* non-NULL for scatter-gather MDL allocations */
 } MALI_MEM;
 
 typedef struct _MALI_SECTION {
@@ -537,6 +542,7 @@ typedef struct _MALI_VM_MAPPING {
     UINT32   BoHandle;
     UINT64   Va;
     UINT64   Size;
+    UINT64   BoOffset;
 } MALI_VM_MAPPING;
 
 typedef struct _MALI_BO {
@@ -554,6 +560,8 @@ typedef struct _MALI_BO {
 typedef struct _MALI_VM {
     BOOLEAN  Active;
     BOOLEAN  Usable;
+    BOOLEAN  Enabled;
+    UINT8    Pad8;
     UINT32   Id;
     UINT32   Pad;
     MALI_VM_PT *Root;
@@ -561,7 +569,7 @@ typedef struct _MALI_VM {
     UINT64   UserVaRange;
     UINT64   KvaNext;
     UINT64   KvaEnd;
-    MALI_VM_MAPPING Mappings[MALI_MAX_VM_MAPPINGS];
+    MALI_VM_MAPPING *Mappings;
 } MALI_VM;
 
 typedef struct _MALI_GROUP_QUEUE {
@@ -588,6 +596,7 @@ typedef struct _MALI_GROUP {
     BOOLEAN  Active;
     BOOLEAN  Terminated;
     BOOLEAN  Timedout;
+    UINT8    DoorbellId;
     UINT32   Slot;
     UINT32   VmId;
     UINT32   QueueCount;
@@ -606,6 +615,25 @@ typedef struct _MALI_GROUP {
     UINT64   SyncGpuVa;
     MALI_GROUP_QUEUE Queues[MALI_UAPI_MAX_QUEUES];
 } MALI_GROUP;
+
+typedef struct _MALI_TILER_CHUNK {
+    struct _MALI_TILER_CHUNK *Next;
+    MALI_MEM Mem;
+    UINT64 GpuVa;
+} MALI_TILER_CHUNK;
+
+typedef struct _MALI_TILER_HEAP {
+    BOOLEAN Active;
+    UINT32  Handle;
+    UINT32  VmId;
+    UINT32  ChunkSize;
+    UINT32  MaxChunks;
+    UINT32  TargetInFlight;
+    UINT32  ChunkCount;
+    MALI_MEM CtxMem;
+    UINT64  CtxGpuVa;
+    MALI_TILER_CHUNK *Head; /* newest chunk; chunks link newest -> oldest */
+} MALI_TILER_HEAP;
 
 typedef struct _MTKMALI_DEV_EXT {
     PDEVICE_OBJECT  Pdo;
@@ -668,6 +696,7 @@ typedef struct _MTKMALI_DEV_EXT {
     MALI_BO         Bos[MALI_MAX_BOS];
     MALI_VM         Vms[MALI_MAX_VMS];
     MALI_GROUP      Groups[MALI_MAX_GROUPS];
+    MALI_TILER_HEAP TilerHeaps[MALI_MAX_HEAPS];
 } MTKMALI_DEV_EXT;
 
 typedef struct _MTKMALI_CTRL_EXT {
@@ -2375,14 +2404,19 @@ static BOOLEAN mali_as_wait_idle(MTKMALI_DEV_EXT *ext, UINT32 as, UINT32 iters)
     return FALSE;
 }
 
-static BOOLEAN mali_as_send_update(MTKMALI_DEV_EXT *ext, UINT32 as)
+static BOOLEAN mali_as_send_cmd(MTKMALI_DEV_EXT *ext, UINT32 as, UINT32 cmd)
 {
     if (!mali_as_wait_idle(ext, as, 10000U)) {
         return FALSE;
     }
-    mali_wr32(ext, mali_as_off(as, REG_AS_OFF_COMMAND), AS_COMMAND_UPDATE);
+    mali_wr32(ext, mali_as_off(as, REG_AS_OFF_COMMAND), cmd);
     dsb_sy();
     return mali_as_wait_idle(ext, as, 10000U);
+}
+
+static BOOLEAN mali_as_send_update(MTKMALI_DEV_EXT *ext, UINT32 as)
+{
+    return mali_as_send_cmd(ext, as, AS_COMMAND_UPDATE);
 }
 
 static BOOLEAN mali_as0_update_safe(MTKMALI_DEV_EXT *ext, const char *what)
@@ -2771,7 +2805,70 @@ static void mali_kmem_free(MALI_MEM *mem)
         mem->Pa = 0;
         mem->Size = 0;
         mem->Cache = MmNonCached;
+        mem->Mdl = NULL;
     }
+}
+
+/* Scatter-gather page allocation for tiler heap chunks (2 MiB chunks need
+ * not be physically contiguous; each 4 KiB page is mapped into the VM). */
+static BOOLEAN mali_pages_alloc(SIZE_T size, MALI_MEM *out)
+{
+    SIZE_T alloc_size;
+    PHYSICAL_ADDRESS low;
+    PHYSICAL_ADDRESS high;
+    PHYSICAL_ADDRESS skip;
+    PMDL mdl;
+    PVOID va;
+
+    if (out == NULL) {
+        return FALSE;
+    }
+    mali_zero(out, sizeof(*out));
+    alloc_size = (size + MALI_PAGE_SIZE - 1U) & ~(SIZE_T)(MALI_PAGE_SIZE - 1U);
+    if (alloc_size == 0) {
+        alloc_size = MALI_PAGE_SIZE;
+    }
+    low.QuadPart = 0;
+    high.QuadPart = 0x000000FFFFFFFFFFULL;
+    skip.QuadPart = 0;
+    mdl = MmAllocatePagesForMdlEx(low, high, skip, alloc_size, MmCached, 0);
+    if (mdl == NULL || mdl->ByteCount < (ULONG)alloc_size) {
+        if (mdl != NULL) {
+            MmFreePagesFromMdl(mdl);
+            IoFreeMdl(mdl);
+        }
+        return FALSE;
+    }
+    va = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE,
+                                      MALI_NORMAL_PAGE_PRIORITY);
+    if (va == NULL) {
+        MmFreePagesFromMdl(mdl);
+        IoFreeMdl(mdl);
+        return FALSE;
+    }
+    mali_zero(va, alloc_size);
+    out->Va = va;
+    out->Pa = 0;
+    out->Size = alloc_size;
+    out->Cache = MmCached;
+    out->Mdl = mdl;
+    mali_mem_clean(out);
+    return TRUE;
+}
+
+static void mali_pages_free(MALI_MEM *mem)
+{
+    if (mem == NULL) {
+        return;
+    }
+    if (mem->Mdl != NULL) {
+        if (mem->Va != NULL) {
+            MmUnmapLockedPages(mem->Va, mem->Mdl);
+        }
+        MmFreePagesFromMdl(mem->Mdl);
+        IoFreeMdl(mem->Mdl);
+    }
+    mali_zero(mem, sizeof(*mem));
 }
 
 /* ---- BO / MDL management ---- */
@@ -2922,9 +3019,13 @@ static NTSTATUS mali_uapi_bo_mmap_offset(MTKMALI_DEV_EXT *ext, MTKMALI_BO_MMAP_O
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN mali_vm_pt_unmap_page(MALI_VM *vm, UINT64 va);
+static BOOLEAN mali_vm_program_as(MTKMALI_DEV_EXT *ext, MALI_VM *vm);
+
 static NTSTATUS mali_uapi_bo_destroy(MTKMALI_DEV_EXT *ext, MTKMALI_BO_DESTROY *req)
 {
     MALI_BO *bo;
+    UINT32 vm_i;
 
     if (req == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -2933,9 +3034,36 @@ static NTSTATUS mali_uapi_bo_destroy(MTKMALI_DEV_EXT *ext, MTKMALI_BO_DESTROY *r
     if (bo == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (bo->PinCount != 0U) {
-        return MALI_STATUS_INVALID_DEVICE_STATE;
+    /* PanVK may destroy a BO while a duplicated ring mapping still exists
+     * (for example after tearing down a queue). Revoke any residual VM
+     * mappings and page-table entries for this BO instead of leaking the
+     * handle or failing BO_DESTROY. */
+    for (vm_i = 0; vm_i < MALI_MAX_VMS; vm_i++) {
+        MALI_VM *vm = &ext->Vms[vm_i];
+        BOOLEAN dirty = FALSE;
+        UINT32 m;
+        if (!vm->Active || vm->Mappings == NULL) {
+            continue;
+        }
+        for (m = 0; m < MALI_MAX_VM_MAPPINGS; m++) {
+            MALI_VM_MAPPING *map = &vm->Mappings[m];
+            UINT64 off;
+            if (!map->Active || map->BoHandle != bo->Handle) {
+                continue;
+            }
+            for (off = 0; off < map->Size; off += MALI_PAGE_SIZE) {
+                (void)mali_vm_pt_unmap_page(vm, map->Va + off);
+            }
+            map->Active = FALSE;
+            dirty = TRUE;
+        }
+        if (dirty && vm->Usable) {
+            if (!mali_vm_program_as(ext, vm)) {
+                vm->Usable = FALSE;
+            }
+        }
     }
+    bo->PinCount = 0U;
     if (bo->Mdl != NULL) {
         if (bo->UserVa != NULL) {
             MmUnmapLockedPages(bo->UserVa, bo->Mdl);
@@ -3121,6 +3249,7 @@ static BOOLEAN mali_vm_program_as(MTKMALI_DEV_EXT *ext, MALI_VM *vm)
     UINT32 as;
     UINT64 transcfg;
     UINT32 fault;
+    BOOLEAN enable;
     char b[384];
     char *p;
 
@@ -3129,20 +3258,42 @@ static BOOLEAN mali_vm_program_as(MTKMALI_DEV_EXT *ext, MALI_VM *vm)
     }
     as = vm->Id;
     transcfg = mali_as_transcfg(ext);
+    enable = vm->Enabled ? FALSE : TRUE;
     mali_wr32(ext, REG_MMU_INT_CLEAR, (1U << as) | (1U << (as + 16U)));
-    mali_wr64(ext, mali_as_off(as, REG_AS_OFF_TRANSTAB), vm->Root->Page.Pa);
-    mali_wr64(ext, mali_as_off(as, REG_AS_OFF_MEMATTR), MALI_MEMATTR_NONCOHERENT);
-    mali_wr64(ext, mali_as_off(as, REG_AS_OFF_TRANSCFG), transcfg);
+    /*
+     * Mirror the proven Pearl/Mali sequence: after PTE edits, lock the whole
+     * VA space and issue FLUSH_MEM so the live MMU drops cached translations.
+     * Only initial enable reprograms the AS configuration and sends UPDATE.
+     */
+    mali_wr64(ext, mali_as_off(as, REG_AS_OFF_LOCKADDR), 63ULL);
     dsb_sy();
-    if (!mali_as_send_update(ext, as)) {
+    if (!mali_as_send_cmd(ext, as, AS_COMMAND_LOCK) ||
+        !mali_as_send_cmd(ext, as, AS_COMMAND_FLUSH_MEM)) {
         p = b;
         p = mali_str(p, "mtkmali: UAPI AS");
         p = mali_dec(p, as);
-        p = mali_str(p, " UPDATE timeout status=");
+        p = mali_str(p, enable ? " enable FLUSH timeout status=" : " FLUSH timeout status=");
         p = mali_hex32(p, mali_rd32(ext, mali_as_off(as, REG_AS_OFF_STATUS)));
         p = mali_str(p, "\r\n");
         mali_log_line(b);
         return FALSE;
+    }
+    if (enable) {
+        mali_wr64(ext, mali_as_off(as, REG_AS_OFF_TRANSTAB), vm->Root->Page.Pa);
+        mali_wr64(ext, mali_as_off(as, REG_AS_OFF_MEMATTR), MALI_MEMATTR_NONCOHERENT);
+        mali_wr64(ext, mali_as_off(as, REG_AS_OFF_TRANSCFG), transcfg);
+        dsb_sy();
+        if (!mali_as_send_update(ext, as)) {
+            p = b;
+            p = mali_str(p, "mtkmali: UAPI AS");
+            p = mali_dec(p, as);
+            p = mali_str(p, " UPDATE timeout status=");
+            p = mali_hex32(p, mali_rd32(ext, mali_as_off(as, REG_AS_OFF_STATUS)));
+            p = mali_str(p, "\r\n");
+            mali_log_line(b);
+            return FALSE;
+        }
+        vm->Enabled = TRUE;
     }
     fault = mali_rd32(ext, mali_as_off(as, REG_AS_OFF_FAULTSTATUS));
     if (fault != 0U) {
@@ -3196,12 +3347,25 @@ static NTSTATUS mali_vm_map_kernel_mem(MTKMALI_DEV_EXT *ext, MALI_VM *vm,
     if (map_size > mem->Size) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!mali_vm_alloc_kva(vm, map_size, MALI_PAGE_SIZE, &gpu_va)) {
+    if (!mali_vm_alloc_kva(vm, map_size,
+                           (map_size >= (2ULL << 20)) ? (2ULL << 20) : MALI_PAGE_SIZE,
+                           &gpu_va)) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     attrs = mali_vm_leaf_attrs(op_flags);
     for (off = 0; off < map_size; off += MALI_PAGE_SIZE) {
-        UINT64 pa = mem->Pa + (UINT64)off;
+        UINT64 pa;
+        if (mem->Mdl != NULL) {
+            PPFN_NUMBER pfns = MALI_MDL_PFN_ARRAY(mem->Mdl);
+            UINT32 page = (UINT32)(off >> 12);
+            pa = ((UINT64)pfns[page]) << 12;
+            if (pa == 0 || (pa & (MALI_PAGE_SIZE - 1U)) != 0 || (pa >> 40) != 0) {
+                st = STATUS_DEVICE_DATA_ERROR;
+                break;
+            }
+        } else {
+            pa = mem->Pa + (UINT64)off;
+        }
         if (!mali_vm_pt_map_page(vm, gpu_va + (UINT64)off, pa, attrs)) {
             st = STATUS_DEVICE_DATA_ERROR;
             break;
@@ -3276,8 +3440,16 @@ static NTSTATUS mali_uapi_vm_create(MTKMALI_DEV_EXT *ext, MTKMALI_VM_CREATE *req
     vm = &ext->Vms[slot - 1U];
     mali_zero(vm, sizeof(*vm));
     vm->Id = slot;
+    vm->Mappings = (MALI_VM_MAPPING *)ExAllocatePoolWithTag(
+        NonPagedPoolNx, sizeof(MALI_VM_MAPPING) * MALI_MAX_VM_MAPPINGS, MALI_UAPI_TAG);
+    if (vm->Mappings == NULL) {
+        mali_zero(vm, sizeof(*vm));
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    mali_zero(vm->Mappings, sizeof(MALI_VM_MAPPING) * MALI_MAX_VM_MAPPINGS);
     vm->Root = mali_vm_pt_new(vm);
     if (vm->Root == NULL) {
+        ExFreePoolWithTag(vm->Mappings, MALI_UAPI_TAG);
         mali_zero(vm, sizeof(*vm));
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -3294,6 +3466,7 @@ static NTSTATUS mali_uapi_vm_create(MTKMALI_DEV_EXT *ext, MTKMALI_VM_CREATE *req
             ExFreePoolWithTag(pt, MALI_UAPI_TAG);
             pt = next;
         }
+        ExFreePoolWithTag(vm->Mappings, MALI_UAPI_TAG);
         mali_zero(vm, sizeof(*vm));
         return STATUS_DEVICE_DATA_ERROR;
     }
@@ -3326,10 +3499,15 @@ static BOOLEAN mali_vm_park(MTKMALI_DEV_EXT *ext, MALI_VM *vm)
     if (!mali_as_send_update(ext, as)) {
         return FALSE;
     }
-    return (mali_rd32(ext, mali_as_off(as, REG_AS_OFF_TRANSTAB)) == 0U) ? TRUE : FALSE;
+    if ((mali_rd32(ext, mali_as_off(as, REG_AS_OFF_TRANSTAB)) == 0U)) {
+        vm->Enabled = FALSE;
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static NTSTATUS mali_uapi_group_destroy_internal(MTKMALI_DEV_EXT *ext, MALI_GROUP *grp);
+static void mali_tiler_heaps_release_vm(MTKMALI_DEV_EXT *ext, UINT32 vm_id, BOOLEAN vm_retired);
 
 static NTSTATUS mali_uapi_vm_destroy(MTKMALI_DEV_EXT *ext, MTKMALI_VM_DESTROY *req)
 {
@@ -3358,18 +3536,23 @@ static NTSTATUS mali_uapi_vm_destroy(MTKMALI_DEV_EXT *ext, MTKMALI_VM_DESTROY *r
     if (!NT_SUCCESS(result)) {
         return result;
     }
+    mali_tiler_heaps_release_vm(ext, req->id, FALSE);
     if (!mali_vm_park(ext, vm)) {
         vm->Usable = FALSE;
         return STATUS_DEVICE_DATA_ERROR;
     }
-    for (i = 0; i < MALI_MAX_VM_MAPPINGS; i++) {
-        if (vm->Mappings[i].Active) {
-            MALI_BO *bo = mali_bo_get(ext, vm->Mappings[i].BoHandle);
-            if (bo != NULL && bo->PinCount > 0U) {
-                bo->PinCount--;
+    if (vm->Mappings != NULL) {
+        for (i = 0; i < MALI_MAX_VM_MAPPINGS; i++) {
+            if (vm->Mappings[i].Active) {
+                MALI_BO *bo = mali_bo_get(ext, vm->Mappings[i].BoHandle);
+                if (bo != NULL && bo->PinCount > 0U) {
+                    bo->PinCount--;
+                }
+                vm->Mappings[i].Active = FALSE;
             }
-            vm->Mappings[i].Active = FALSE;
         }
+        ExFreePoolWithTag(vm->Mappings, MALI_UAPI_TAG);
+        vm->Mappings = NULL;
     }
     while (vm->Tables != NULL) {
         MALI_VM_PT *pt = vm->Tables;
@@ -3404,6 +3587,9 @@ static BOOLEAN mali_vm_mapping_overlaps(MALI_VM *vm, UINT64 va, UINT64 size)
 {
     UINT64 end = va + size;
     UINT32 i;
+    if (vm == NULL || vm->Mappings == NULL) {
+        return FALSE;
+    }
     for (i = 0; i < MALI_MAX_VM_MAPPINGS; i++) {
         MALI_VM_MAPPING *m = &vm->Mappings[i];
         UINT64 m_end;
@@ -3421,6 +3607,9 @@ static BOOLEAN mali_vm_mapping_overlaps(MALI_VM *vm, UINT64 va, UINT64 size)
 static MALI_VM_MAPPING *mali_vm_mapping_find_free(MALI_VM *vm)
 {
     UINT32 i;
+    if (vm == NULL || vm->Mappings == NULL) {
+        return NULL;
+    }
     for (i = 0; i < MALI_MAX_VM_MAPPINGS; i++) {
         if (!vm->Mappings[i].Active) {
             return &vm->Mappings[i];
@@ -3499,6 +3688,7 @@ static NTSTATUS mali_uapi_vm_bind(MTKMALI_DEV_EXT *ext, MTKMALI_VM_BIND *req)
         mapping->BoHandle = bo->Handle;
         mapping->Va = req->va;
         mapping->Size = req->size;
+        mapping->BoOffset = req->bo_offset;
         bo->PinCount++;
         if (!mali_vm_program_as(ext, vm)) {
             vm->Usable = FALSE;
@@ -3521,22 +3711,10 @@ static NTSTATUS mali_uapi_vm_bind(MTKMALI_DEV_EXT *ext, MTKMALI_VM_BIND *req)
     }
     if (op_type == MTKMALI_VM_BIND_OP_TYPE_UNMAP) {
         UINT64 off;
+        UINT64 unmap_end = req->va + req->size;
         UINT32 i;
         if (req->bo_handle != 0U || req->bo_offset != 0ULL) {
             return STATUS_INVALID_PARAMETER;
-        }
-        for (i = 0; i < MALI_MAX_VM_MAPPINGS; i++) {
-            MALI_VM_MAPPING *m = &vm->Mappings[i];
-            UINT64 m_end;
-            if (!m->Active) {
-                continue;
-            }
-            m_end = m->Va + m->Size;
-            if (req->va < m_end && m->Va < req->va + req->size) {
-                if (m->Va != req->va || m->Size != req->size) {
-                    return STATUS_NOT_SUPPORTED;
-                }
-            }
         }
         for (off = 0; off < req->size; off += MALI_PAGE_SIZE) {
             if (!mali_vm_pt_unmap_page(vm, req->va + off)) {
@@ -3545,12 +3723,51 @@ static NTSTATUS mali_uapi_vm_bind(MTKMALI_DEV_EXT *ext, MTKMALI_VM_BIND *req)
         }
         for (i = 0; i < MALI_MAX_VM_MAPPINGS; i++) {
             MALI_VM_MAPPING *m = &vm->Mappings[i];
-            if (m->Active && m->Va == req->va && m->Size == req->size) {
+            UINT64 m_end;
+            UINT64 ov_start;
+            UINT64 ov_end;
+            if (!m->Active) {
+                continue;
+            }
+            m_end = m->Va + m->Size;
+            if (!(req->va < m_end && m->Va < unmap_end)) {
+                continue;
+            }
+            ov_start = (m->Va > req->va) ? m->Va : req->va;
+            ov_end = (m_end < unmap_end) ? m_end : unmap_end;
+            if (ov_start == m->Va && ov_end == m_end) {
                 MALI_BO *bo = mali_bo_get(ext, m->BoHandle);
                 if (bo != NULL && bo->PinCount > 0U) {
                     bo->PinCount--;
                 }
                 m->Active = FALSE;
+            } else if (ov_start == m->Va) {
+                /* Trim the front of the mapping. */
+                UINT64 delta = ov_end - m->Va;
+                m->Va = ov_end;
+                m->BoOffset += delta;
+                m->Size = m_end - ov_end;
+            } else if (ov_end == m_end) {
+                /* Trim the back of the mapping. */
+                m->Size = ov_start - m->Va;
+            } else {
+                /* Split a mapping around the unmapped hole. */
+                MALI_VM_MAPPING *right = mali_vm_mapping_find_free(vm);
+                if (right == NULL) {
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                right->Active = TRUE;
+                right->BoHandle = m->BoHandle;
+                right->Va = ov_end;
+                right->Size = m_end - ov_end;
+                right->BoOffset = m->BoOffset + (ov_end - m->Va);
+                m->Size = ov_start - m->Va;
+                {
+                    MALI_BO *bo = mali_bo_get(ext, m->BoHandle);
+                    if (bo != NULL) {
+                        bo->PinCount++;
+                    }
+                }
             }
         }
         if (!mali_vm_program_as(ext, vm)) {
@@ -3560,6 +3777,213 @@ static NTSTATUS mali_uapi_vm_bind(MTKMALI_DEV_EXT *ext, MTKMALI_VM_BIND *req)
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_PARAMETER;
+}
+
+/* ---- tiler heap UAPI ---- */
+
+static MALI_TILER_HEAP *mali_tiler_heap_get(MTKMALI_DEV_EXT *ext, UINT32 handle)
+{
+    MALI_TILER_HEAP *h;
+    if (ext == NULL || handle < 1U || handle > MALI_MAX_HEAPS) {
+        return NULL;
+    }
+    h = &ext->TilerHeaps[handle - 1U];
+    return h->Active ? h : NULL;
+}
+
+static NTSTATUS mali_tiler_heap_destroy_internal(MTKMALI_DEV_EXT *ext,
+                                                 MALI_TILER_HEAP *h,
+                                                 BOOLEAN vm_retired)
+{
+    MALI_TILER_CHUNK *chunk;
+    MALI_VM *vm;
+
+    if (ext == NULL || h == NULL || !h->Active) {
+        return STATUS_SUCCESS;
+    }
+    vm = mali_vm_get(ext, h->VmId);
+    if (!vm_retired && vm != NULL && vm->Usable) {
+        for (chunk = h->Head; chunk != NULL; chunk = chunk->Next) {
+            if (chunk->GpuVa != 0ULL) {
+                (void)mali_vm_unmap_kernel_range(ext, vm, chunk->GpuVa, h->ChunkSize);
+            }
+        }
+        if (h->CtxGpuVa != 0ULL) {
+            (void)mali_vm_unmap_kernel_range(ext, vm, h->CtxGpuVa, MALI_PAGE_SIZE);
+        }
+    }
+    chunk = h->Head;
+    while (chunk != NULL) {
+        MALI_TILER_CHUNK *next = chunk->Next;
+        mali_pages_free(&chunk->Mem);
+        ExFreePoolWithTag(chunk, MALI_UAPI_TAG);
+        chunk = next;
+    }
+    mali_pages_free(&h->CtxMem);
+    mali_zero(h, sizeof(*h));
+    return STATUS_SUCCESS;
+}
+
+static void mali_tiler_heaps_release_vm(MTKMALI_DEV_EXT *ext, UINT32 vm_id,
+                                        BOOLEAN vm_retired)
+{
+    UINT32 i;
+    if (ext == NULL) {
+        return;
+    }
+    for (i = 0; i < MALI_MAX_HEAPS; i++) {
+        MALI_TILER_HEAP *h = &ext->TilerHeaps[i];
+        if (h->Active && (vm_id == 0U || h->VmId == vm_id)) {
+            (void)mali_tiler_heap_destroy_internal(ext, h, vm_retired);
+        }
+    }
+}
+
+/*
+ * Allocate, map and prepend a tiler heap chunk.  Panthor chains chunks newest
+ * first: each newly created chunk's 64-byte header stores the previous head as
+ * (gpu_va & ~0xfff) | (chunk_size >> 12).  Chunks allocated to satisfy a tiler
+ * OOM exception start with a zero header; firmware links those itself.
+ */
+static MALI_TILER_CHUNK *mali_tiler_chunk_add(MTKMALI_DEV_EXT *ext, MALI_VM *vm,
+                                              MALI_TILER_HEAP *h,
+                                              BOOLEAN link_previous)
+{
+    MALI_TILER_CHUNK *chunk;
+    UINT64 header = 0ULL;
+    NTSTATUS st;
+
+    if (ext == NULL || vm == NULL || h == NULL || !h->Active ||
+        h->ChunkCount >= h->MaxChunks) {
+        return NULL;
+    }
+    chunk = (MALI_TILER_CHUNK *)ExAllocatePoolWithTag(
+        NonPagedPoolNx, sizeof(*chunk), MALI_UAPI_TAG);
+    if (chunk == NULL) {
+        return NULL;
+    }
+    mali_zero(chunk, sizeof(*chunk));
+    if (!mali_pages_alloc(h->ChunkSize, &chunk->Mem)) {
+        ExFreePoolWithTag(chunk, MALI_UAPI_TAG);
+        return NULL;
+    }
+    st = mali_vm_map_kernel_mem(ext, vm, &chunk->Mem, h->ChunkSize,
+                                MTKMALI_VM_BIND_MAP_NOEXEC, &chunk->GpuVa);
+    if (!NT_SUCCESS(st)) {
+        mali_pages_free(&chunk->Mem);
+        ExFreePoolWithTag(chunk, MALI_UAPI_TAG);
+        return NULL;
+    }
+    if (link_previous && h->Head != NULL) {
+        header = (h->Head->GpuVa & ~0xFFFULL) |
+                 ((UINT64)h->ChunkSize >> 12);
+    }
+    *(volatile UINT64 *)chunk->Mem.Va = header;
+    mali_dcache_cvac_range(chunk->Mem.Va, 64U);
+    dsb_sy();
+    chunk->Next = h->Head;
+    h->Head = chunk;
+    h->ChunkCount++;
+    return chunk;
+}
+
+static NTSTATUS mali_uapi_tiler_heap_create(MTKMALI_DEV_EXT *ext,
+                                            MTKMALI_TILER_HEAP_CREATE *req)
+{
+    MALI_VM *vm;
+    MALI_TILER_HEAP *h = NULL;
+    UINT32 i;
+    UINT32 handle = 0;
+    NTSTATUS st = STATUS_SUCCESS;
+    char b[384];
+    char *p;
+
+    if (req == NULL || req->initial_chunk_count == 0U ||
+        req->initial_chunk_count > req->max_chunks ||
+        req->max_chunks > MALI_MAX_HEAP_CHUNKS ||
+        (req->chunk_size & (MALI_PAGE_SIZE - 1U)) != 0U ||
+        req->chunk_size < (128U << 10) || req->chunk_size > (8U << 20) ||
+        (UINT64)req->initial_chunk_count * (UINT64)req->chunk_size > (256ULL << 20)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    vm = mali_vm_get(ext, req->vm_id);
+    if (vm == NULL || !vm->Usable) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < MALI_MAX_HEAPS; i++) {
+        if (!ext->TilerHeaps[i].Active) {
+            h = &ext->TilerHeaps[i];
+            handle = i + 1U;
+            break;
+        }
+    }
+    if (h == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    mali_zero(h, sizeof(*h));
+    h->Active = TRUE;
+    h->Handle = handle;
+    h->VmId = req->vm_id;
+    h->ChunkSize = req->chunk_size;
+    h->MaxChunks = req->max_chunks;
+    h->TargetInFlight = req->target_in_flight;
+    h->ChunkCount = 0U;
+
+    if (!mali_pages_alloc(MALI_PAGE_SIZE, &h->CtxMem)) {
+        st = STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
+    st = mali_vm_map_kernel_mem(ext, vm, &h->CtxMem, MALI_PAGE_SIZE,
+                                MTKMALI_VM_BIND_MAP_NOEXEC, &h->CtxGpuVa);
+    if (!NT_SUCCESS(st)) {
+        goto fail;
+    }
+
+    for (i = 0; i < req->initial_chunk_count; i++) {
+        if (mali_tiler_chunk_add(ext, vm, h, TRUE) == NULL) {
+            st = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail;
+        }
+    }
+
+    req->handle = h->Handle;
+    req->tiler_heap_ctx_gpu_va = h->CtxGpuVa;
+    req->first_heap_chunk_gpu_va = h->Head->GpuVa;
+    p = b;
+    p = mali_str(p, "mtkmali: UAPI TILER_HEAP_CREATE handle=");
+    p = mali_dec(p, h->Handle);
+    p = mali_str(p, " vm=AS");
+    p = mali_dec(p, h->VmId);
+    p = mali_str(p, " chunks=");
+    p = mali_dec(p, h->ChunkCount);
+    p = mali_str(p, " size=");
+    p = mali_dec(p, h->ChunkSize);
+    p = mali_str(p, " ctx=");
+    p = mali_hex64(p, h->CtxGpuVa);
+    p = mali_str(p, " first=");
+    p = mali_hex64(p, req->first_heap_chunk_gpu_va);
+    p = mali_str(p, "\r\n");
+    mali_log_line(b);
+    return STATUS_SUCCESS;
+
+fail:
+    (void)mali_tiler_heap_destroy_internal(ext, h, FALSE);
+    return st;
+}
+
+static NTSTATUS mali_uapi_tiler_heap_destroy(MTKMALI_DEV_EXT *ext,
+                                             MTKMALI_TILER_HEAP_DESTROY *req)
+{
+    MALI_TILER_HEAP *h;
+    if (req == NULL || req->handle == 0U || req->pad != 0U) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    h = mali_tiler_heap_get(ext, req->handle);
+    if (h == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    mali_log_line("mtkmali: UAPI TILER_HEAP_DESTROY\r\n");
+    return mali_tiler_heap_destroy_internal(ext, h, FALSE);
 }
 
 /* ---- CSF group / queue / sync UAPI ---- */
@@ -3761,13 +4185,13 @@ static void mali_group_free_storage(MTKMALI_DEV_EXT *ext, MALI_GROUP *grp)
     if (grp == NULL) {
         return;
     }
+    if (grp->DoorbellId > 0U && grp->DoorbellId < 32U) {
+        ext->DoorbellMask &= ~(1U << grp->DoorbellId);
+    }
     for (q = 0; q < MALI_UAPI_MAX_QUEUES; q++) {
         MALI_GROUP_QUEUE *qu = &grp->Queues[q];
         if (!qu->Active) {
             continue;
-        }
-        if (qu->DoorbellId > 0U && qu->DoorbellId < 32U) {
-            ext->DoorbellMask &= ~(1U << qu->DoorbellId);
         }
         if (qu->SharedPages != 0U) {
             mali_shared_free_pages(ext, qu->SharedOff, qu->SharedPages);
@@ -3802,6 +4226,8 @@ static NTSTATUS mali_uapi_group_create(MTKMALI_DEV_EXT *ext, MTKMALI_GROUP_CREAT
     UINT32 slot_bit;
     UINT32 want_ep;
     UINT32 ep_req;
+    UINT8 group_db = 0U;
+    UINT8 cand;
     BOOLEAN started = FALSE;
     NTSTATUS st = STATUS_SUCCESS;
     char b[512];
@@ -3929,14 +4355,29 @@ static NTSTATUS mali_uapi_group_create(MTKMALI_DEV_EXT *ext, MTKMALI_GROUP_CREAT
         goto fail;
     }
 
+    /*
+     * Panthor/Kbase/MaliMetal/Pearl assign one doorbell per CSG slot
+     * (slot + 1) and every queue in the group shares that doorbell.
+     */
+    for (cand = 1U; cand < 16U; cand++) {
+        if ((ext->DoorbellMask & (1U << cand)) == 0U) {
+            ext->DoorbellMask |= (1U << cand);
+            group_db = cand;
+            break;
+        }
+    }
+    if (group_db == 0U) {
+        st = STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
+    grp->DoorbellId = group_db;
+
     for (q = 0; q < req->queue_count; q++) {
         MALI_GROUP_QUEUE *qu = &grp->Queues[q];
         UINT64 cs_ctl_va = csg_ctl_va + MALI_CSF_STREAM_CONTROL_OFFSET +
                            (UINT64)q * csg_ctl->StreamStride;
         volatile MALI_CS_CONTROL *cs_ctl =
             (volatile MALI_CS_CONTROL *)mali_shared_ptr(ext, cs_ctl_va, sizeof(MALI_CS_CONTROL));
-        UINT8 db = 0U;
-        UINT8 cand;
 
         qu->Active = TRUE;
         if (cs_ctl == NULL) {
@@ -3949,19 +4390,8 @@ static NTSTATUS mali_uapi_group_create(MTKMALI_DEV_EXT *ext, MTKMALI_GROUP_CREAT
             st = STATUS_DEVICE_DATA_ERROR;
             goto fail;
         }
-        for (cand = 1U; cand < 16U; cand++) {
-            if ((ext->DoorbellMask & (1U << cand)) == 0U) {
-                ext->DoorbellMask |= (1U << cand);
-                db = cand;
-                break;
-            }
-        }
-        if (db == 0U) {
-            st = STATUS_INSUFFICIENT_RESOURCES;
-            goto fail;
-        }
         qu->Priority = req->queues[q].priority;
-        qu->DoorbellId = db;
+        qu->DoorbellId = group_db;
         qu->RingSize = req->queues[q].ringbuf_size;
         if (!mali_shared_alloc_pages(ext, 1U, &qu->SharedOff)) {
             st = STATUS_INSUFFICIENT_RESOURCES;
@@ -4345,6 +4775,110 @@ static NTSTATUS mali_uapi_group_submit(MTKMALI_DEV_EXT *ext, MTKMALI_GROUP_SUBMI
     return STATUS_SUCCESS;
 }
 
+/*
+ * Service pending CS_TILER_OOM events for a resident group.  The firmware
+ * stalls the queue until the host either supplies a fresh tiler heap chunk
+ * (heap_start = heap_end = va | (chunk_size >> 12)), or replies 0 so it can
+ * fall back to its incremental-rendering exception handler.
+ */
+static void mali_group_service_tiler_oom(MTKMALI_DEV_EXT *ext, MALI_GROUP *grp)
+{
+    UINT32 irq;
+    UINT32 pending;
+    UINT32 handled = 0U;
+    UINT32 q;
+    static UINT32 reports = 0U;
+
+    if (ext == NULL || grp == NULL || !grp->Active ||
+        ext->Shared == NULL || ext->Shared->Mem.Va == NULL ||
+        grp->CsgIn == NULL || grp->CsgOut == NULL ||
+        grp->GlbIn == NULL || grp->GlbOut == NULL) {
+        return;
+    }
+    mali_mem_invalidate(&ext->Shared->Mem);
+    irq = grp->CsgOut->CsIrqReq;
+    pending = irq ^ grp->CsgIn->CsIrqAck;
+    if (pending == 0U) {
+        return;
+    }
+
+    for (q = 0; q < grp->QueueCount; q++) {
+        UINT32 bit = 1U << q;
+        MALI_GROUP_QUEUE *qu;
+        MALI_TILER_HEAP *h = NULL;
+        UINT64 heap_address;
+        UINT64 chunk = 0ULL;
+        UINT32 req;
+        UINT32 ack;
+        UINT32 i;
+
+        if ((pending & bit) == 0U) {
+            continue;
+        }
+        qu = &grp->Queues[q];
+        if (!qu->Active || qu->CsIn == NULL || qu->CsOut == NULL) {
+            continue;
+        }
+        req = qu->CsIn->Req;
+        ack = qu->CsOut->Ack;
+        if (((req ^ ack) & MALI_CS_TILER_OOM_BIT) == 0U) {
+            continue;
+        }
+        heap_address = qu->CsOut->HeapAddress;
+        for (i = 0U; i < MALI_MAX_HEAPS; i++) {
+            MALI_TILER_HEAP *cand_heap = &ext->TilerHeaps[i];
+            if (cand_heap->Active && cand_heap->VmId == grp->VmId &&
+                cand_heap->CtxGpuVa == heap_address) {
+                h = cand_heap;
+                break;
+            }
+        }
+        if (h != NULL) {
+            MALI_VM *vm = mali_vm_get(ext, grp->VmId);
+            MALI_TILER_CHUNK *new_chunk = mali_tiler_chunk_add(ext, vm, h, FALSE);
+            if (new_chunk != NULL) {
+                chunk = (new_chunk->GpuVa & ~0xFFFULL) |
+                        ((UINT64)h->ChunkSize >> 12);
+            }
+        }
+        qu->CsIn->HeapStart = chunk;
+        qu->CsIn->HeapEnd = chunk;
+        qu->CsIn->Req = (req & ~MALI_CS_TILER_OOM_BIT) |
+                        (ack & MALI_CS_TILER_OOM_BIT);
+        handled |= bit;
+        if (reports < 32U) {
+            char b[384];
+            char *p = b;
+            reports++;
+            p = mali_str(p, "mtkmali: UAPI CS_TILER_OOM group=");
+            p = mali_dec(p, grp->Slot + 1U);
+            p = mali_str(p, " q=");
+            p = mali_dec(p, q);
+            p = mali_str(p, " heap=");
+            p = mali_hex64(p, heap_address);
+            p = mali_str(p, " chunk=");
+            p = mali_hex64(p, chunk);
+            p = mali_str(p, " count=");
+            p = mali_dec(p, h != NULL ? h->ChunkCount : 0U);
+            p = mali_str(p, "\r\n");
+            mali_log_line(b);
+        }
+    }
+
+    if (handled != 0U) {
+        UINT32 slot_bit = 1U << grp->Slot;
+        grp->CsgIn->CsIrqAck = (grp->CsgIn->CsIrqAck & ~handled) |
+                                (irq & handled);
+        grp->CsgIn->DoorbellReq = (grp->CsgIn->DoorbellReq & ~handled) |
+                                  ((~grp->CsgOut->DoorbellAck) & handled);
+        grp->GlbIn->DoorbellReq = (grp->GlbIn->DoorbellReq & ~slot_bit) |
+                                  ((~grp->GlbOut->DoorbellAck) & slot_bit);
+        mali_mem_clean(&ext->Shared->Mem);
+        mali_wr32(ext, REG_CSF_DOORBELL_BASE, 1U);
+        dsb_sy();
+    }
+}
+
 static NTSTATUS mali_uapi_syncobj_wait(MTKMALI_DEV_EXT *ext, MTKMALI_SYNCOBJ_WAIT *req)
 {
     MALI_GROUP *grp;
@@ -4375,6 +4909,7 @@ static NTSTATUS mali_uapi_syncobj_wait(MTKMALI_DEV_EXT *ext, MTKMALI_SYNCOBJ_WAI
     }
     attempts = (timeout_ms == 0ULL) ? 1U : (UINT32)((timeout_ms + 9ULL) / 10ULL);
     for (i = 0; i < attempts; i++) {
+        mali_group_service_tiler_oom(ext, grp);
         mali_mem_invalidate(&grp->SyncMem);
         cur = *seqp;
         if (cur > qu->CompletedSeq) {
@@ -4459,6 +4994,7 @@ static NTSTATUS mali_uapi_group_get_state(MTKMALI_DEV_EXT *ext, MTKMALI_GROUP_GE
     if (grp == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    mali_group_service_tiler_oom(ext, grp);
     mali_mem_invalidate(&ext->Shared->Mem);
     for (q = 0; q < grp->QueueCount; q++) {
         MALI_GROUP_QUEUE *qu = &grp->Queues[q];
@@ -4508,17 +5044,22 @@ static void mali_uapi_cleanup(MTKMALI_DEV_EXT *ext)
         MALI_VM *vm = &ext->Vms[i];
         if (vm->Active) {
             UINT32 m;
+            mali_tiler_heaps_release_vm(ext, vm->Id, TRUE);
             if (ext->GpuBase != NULL && ext->McuStarted) {
                 (void)mali_vm_park(ext, vm);
             }
-            for (m = 0; m < MALI_MAX_VM_MAPPINGS; m++) {
-                if (vm->Mappings[m].Active) {
-                    MALI_BO *bo = mali_bo_get(ext, vm->Mappings[m].BoHandle);
-                    if (bo != NULL && bo->PinCount > 0U) {
-                        bo->PinCount--;
+            if (vm->Mappings != NULL) {
+                for (m = 0; m < MALI_MAX_VM_MAPPINGS; m++) {
+                    if (vm->Mappings[m].Active) {
+                        MALI_BO *bo = mali_bo_get(ext, vm->Mappings[m].BoHandle);
+                        if (bo != NULL && bo->PinCount > 0U) {
+                            bo->PinCount--;
+                        }
+                        vm->Mappings[m].Active = FALSE;
                     }
-                    vm->Mappings[m].Active = FALSE;
                 }
+                ExFreePoolWithTag(vm->Mappings, MALI_UAPI_TAG);
+                vm->Mappings = NULL;
             }
             while (vm->Tables != NULL) {
                 MALI_VM_PT *pt = vm->Tables;
@@ -4529,6 +5070,7 @@ static void mali_uapi_cleanup(MTKMALI_DEV_EXT *ext)
             mali_zero(vm, sizeof(*vm));
         }
     }
+    mali_tiler_heaps_release_vm(ext, 0, TRUE);
     for (i = 0; i < MALI_MAX_BOS; i++) {
         MALI_BO *bo = &ext->Bos[i];
         if (bo->Active) {
@@ -4644,6 +5186,18 @@ static NTSTATUS mali_uapi_dispatch(MTKMALI_DEV_EXT *ext, ULONG code, PVOID buffe
         need = sizeof(MTKMALI_SYNCOBJ_WAIT);
         if (input_len < need || output_len < need) return STATUS_BUFFER_TOO_SMALL;
         st = mali_uapi_syncobj_wait(ext, (MTKMALI_SYNCOBJ_WAIT *)buffer);
+        ret_len = need;
+        break;
+    case MTKMALI_IOCTL_TILER_HEAP_CREATE:
+        need = sizeof(MTKMALI_TILER_HEAP_CREATE);
+        if (input_len < need || output_len < need) return STATUS_BUFFER_TOO_SMALL;
+        st = mali_uapi_tiler_heap_create(ext, (MTKMALI_TILER_HEAP_CREATE *)buffer);
+        ret_len = need;
+        break;
+    case MTKMALI_IOCTL_TILER_HEAP_DESTROY:
+        need = sizeof(MTKMALI_TILER_HEAP_DESTROY);
+        if (input_len < need || output_len < need) return STATUS_BUFFER_TOO_SMALL;
+        st = mali_uapi_tiler_heap_destroy(ext, (MTKMALI_TILER_HEAP_DESTROY *)buffer);
         ret_len = need;
         break;
     default:
@@ -4970,6 +5524,7 @@ static NTSTATUS MtkMaliPnp(PDEVICE_OBJECT Fdo, PIRP Irp)
             ext->SharedPageCount = 0;
             ext->DoorbellMask = 0;
             mali_zero(ext->SharedUsed, sizeof(ext->SharedUsed));
+            mali_zero(ext->TilerHeaps, sizeof(ext->TilerHeaps));
             if (gMaliCtlExt != NULL) {
                 gMaliCtlExt->Ext = ext;
             }

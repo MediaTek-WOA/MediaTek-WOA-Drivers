@@ -1,0 +1,12 @@
+[binaries]
+c = '/home/mytiantian/toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang'
+cpp = '/home/mytiantian/toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang++'
+ar = '/home/mytiantian/toolchains/llvm-mingw/bin/aarch64-w64-mingw32-ar'
+strip = '/home/mytiantian/toolchains/llvm-mingw/bin/aarch64-w64-mingw32-strip'
+windres = '/home/mytiantian/toolchains/llvm-mingw/bin/aarch64-w64-mingw32-windres'
+dlltool = '/home/mytiantian/toolchains/llvm-mingw/bin/aarch64-w64-mingw32-dlltool'
+[host_machine]
+system = 'windows'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'

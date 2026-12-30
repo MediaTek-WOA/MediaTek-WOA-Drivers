@@ -1,0 +1,694 @@
+diff --git a/include/drm-uapi/drm.h b/include/drm-uapi/drm.h
+index ceb0f9e..651acbf 100644
+--- a/include/drm-uapi/drm.h
++++ b/include/drm-uapi/drm.h
+@@ -41,6 +41,46 @@
+ #include <asm/ioctl.h>
+ typedef unsigned int drm_handle_t;
+ 
++#elif defined(_WIN32)
++
++#include <stdint.h>
++#include <stddef.h>
++#include <sys/types.h>
++typedef int8_t   __s8;
++typedef uint8_t  __u8;
++typedef int16_t  __s16;
++typedef uint16_t __u16;
++typedef int32_t  __s32;
++typedef uint32_t __u32;
++typedef int64_t  __s64;
++typedef uint64_t __u64;
++typedef size_t   __kernel_size_t;
++typedef unsigned long drm_handle_t;
++
++/* Linux asm-generic ioctl encoding, used only for the DRM ioctl IDs. */
++#ifndef _IOC_NRBITS
++#define _IOC_NRBITS     8
++#define _IOC_TYPEBITS   8
++#define _IOC_SIZEBITS   14
++#define _IOC_DIRBITS    2
++#define _IOC_NRSHIFT    0
++#define _IOC_TYPESHIFT  (_IOC_NRSHIFT + _IOC_NRBITS)
++#define _IOC_SIZESHIFT  (_IOC_TYPESHIFT + _IOC_TYPEBITS)
++#define _IOC_DIRSHIFT   (_IOC_SIZESHIFT + _IOC_SIZEBITS)
++#define _IOC_NONE       0U
++#define _IOC_WRITE      1U
++#define _IOC_READ       2U
++#define _IOC(dir,type,nr,size) \
++   ((((dir) & 3U) << _IOC_DIRSHIFT) | \
++    (((type) & 0xffU) << _IOC_TYPESHIFT) | \
++    (((nr) & 0xffU) << _IOC_NRSHIFT) | \
++    (((size) & 0x3fffU) << _IOC_SIZESHIFT))
++#define _IO(type,nr)        _IOC(_IOC_NONE, (type), (nr), 0)
++#define _IOR(type,nr,size)  _IOC(_IOC_READ, (type), (nr), sizeof(size))
++#define _IOW(type,nr,size)  _IOC(_IOC_WRITE, (type), (nr), sizeof(size))
++#define _IOWR(type,nr,size) _IOC(_IOC_READ | _IOC_WRITE, (type), (nr), sizeof(size))
++#endif
++
+ #else /* One of the BSDs or GNU */
+ 
+ #include <stdint.h>
+diff --git a/src/panfrost/compiler/bifrost/compiler.h b/src/panfrost/compiler/bifrost/compiler.h
+index 0c82ece..c9bcbd5 100644
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -295,28 +295,30 @@ typedef struct {
+ 
+    /* modifiers, should only be set if applicable for a given instruction.
+     * For *IDP.v4i8, abs plays the role of sign. For bitwise ops where
+-    * applicable, neg plays the role of not */
+-   bool abs : 1;
+-   bool neg : 1;
++    * applicable, neg plays the role of not.
++    * Keep all bitfields unsigned so MSVC/Windows and GCC/Clang/Linux produce
++    * the same packed 64-bit layout. */
++   unsigned abs : 1;
++   unsigned neg : 1;
+ 
+    /* The last use of a value, should be purged from the register cache.
+     * Set by liveness analysis. */
+-   bool discard : 1;
++   unsigned discard : 1;
+ 
+    /* For a source, the swizzle. For a destination, acts a bit like a
+     * write mask. Identity for the full 32-bit, H00 for only caring about
+     * the lower half, other values unused. */
+-   enum bi_swizzle swizzle : 5;
+-   uint32_t offset         : 3;
+-   enum bi_index_type type : 3;
++   unsigned swizzle : 5;
++   unsigned offset  : 3;
++   unsigned type    : 3;
+ 
+    /* Last use of an SSA value; similar to discard, but applies to the
+     * SSA analysis and does not have any HW restrictions (discard gets
+     * sent to the hardware eventually. */
+-   bool kill_ssa : 1;
++   unsigned kill_ssa : 1;
+ 
+    /* Register class */
+-   bool memory : 1;
++   unsigned memory : 1;
+ 
+    /* Must be zeroed so we can hash the whole 64-bits at a time */
+    unsigned padding : (32 - 16);
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.c b/src/panfrost/compiler/midgard/midgard_compile.c
+index ca695dc..b6f5cd8 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.c
++++ b/src/panfrost/compiler/midgard/midgard_compile.c
+@@ -4,7 +4,6 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
+-#include <err.h>
+ #include <fcntl.h>
+ #include <stdint.h>
+ #include <stdio.h>
+diff --git a/src/panfrost/compiler/pan_nir.h b/src/panfrost/compiler/pan_nir.h
+index 934a155..e4f28cb 100644
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -273,8 +273,8 @@ bool pan_nir_lower_divergent_scratch(nir_shader *shader, unsigned arch);
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_bi_tex_flags {
+-   bool skip : 1;
+-   bool explicit_lod : 1;
++   unsigned skip : 1;
++   unsigned explicit_lod : 1;
+    unsigned _pad : 14;
+    unsigned sampler_idx : 8;
+    unsigned texture_idx : 8;
+@@ -301,23 +301,23 @@ enum pan_bi_sample_loc {
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_va_tex_flags {
+-   bool wide_indices : 1;
+-   bool array_enable : 1;
+-   bool texel_offset : 1;
+-   bool compare_enable : 1;
++   unsigned wide_indices : 1;
++   unsigned array_enable : 1;
++   unsigned texel_offset : 1;
++   unsigned compare_enable : 1;
+    unsigned lod_mode : 3;
+-   bool derivative_enable : 1;
+-   bool force_delta_enable : 1;
+-   bool lod_bias_disable : 1;
+-   bool lod_clamp_disable : 1;
++   unsigned derivative_enable : 1;
++   unsigned force_delta_enable : 1;
++   unsigned lod_bias_disable : 1;
++   unsigned lod_clamp_disable : 1;
+    /* For 1D, 2D and 3D textures, this makes the hardware read an extra q
+     * coordinate and divide the other coordinates by it. For cube maps, it
+     * instead makes the hardware build the cube map descriptor internally
+     * from the raw direction vector.
+     */
+-   bool projection_enable : 1;
+-   enum pan_bi_sample_loc var_sample_loc : 2;
+-   bool var_buf_src_f16 : 1;
++   unsigned projection_enable : 1;
++   unsigned var_sample_loc : 2;
++   unsigned var_buf_src_f16 : 1;
+    unsigned _pad : 17;
+ };
+ PRAGMA_DIAGNOSTIC_POP
+@@ -332,8 +332,8 @@ enum pan_bi_varying_name {
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_bi_var_special_flags {
+-   enum pan_bi_varying_name name : 2;
+-   enum pan_bi_sample_loc sample_loc : 2;
++   unsigned name : 2;
++   unsigned sample_loc : 2;
+    unsigned _pad : 28;
+ };
+ PRAGMA_DIAGNOSTIC_POP
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 20ee6db..b3e9b22 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -6,9 +6,11 @@ libpankmod_lib_link_with = []
+ libpankmod_lib_inc = []
+ libpankmod_lib_code = [
+   'pan_kmod.c',
+-  'panfrost_kmod.c',
+   'panthor_kmod.c',
+ ]
++if host_machine.system() != 'windows'
++  libpankmod_lib_code += 'panfrost_kmod.c'
++endif
+ 
+ if with_panfrost_vdrm
+   libpankmod_lib_inc += [inc_virtio_gpu, inc_virtio_vdrm, include_directories('virtio')]
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index 141bb49..a415c77 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -12,7 +12,9 @@
+ #include "pan_kmod.h"
+ #include "pan_kmod_backend.h"
+ 
++#ifndef _WIN32
+ extern const struct pan_kmod_ops panfrost_kmod_ops;
++#endif
+ extern const struct pan_kmod_ops panthor_kmod_ops;
+ #ifdef HAVE_PANFROST_VDRM
+ extern const struct pan_kmod_ops panfrost_virtio_gpu_ops;
+@@ -23,10 +25,12 @@ static const struct backend {
+    const char *name;
+    const struct pan_kmod_ops *ops;
+ } backends[] = {
++#ifndef _WIN32
+    {
+       "panfrost",
+       &panfrost_kmod_ops,
+    },
++#endif
+    {
+       "panthor",
+       &panthor_kmod_ops,
+diff --git a/src/panfrost/lib/kmod/pan_kmod_backend.h b/src/panfrost/lib/kmod/pan_kmod_backend.h
+index e53ae1a..fa10247 100644
+--- a/src/panfrost/lib/kmod/pan_kmod_backend.h
++++ b/src/panfrost/lib/kmod/pan_kmod_backend.h
+@@ -125,8 +125,13 @@ pan_kmod_dev_init(struct pan_kmod_dev *dev, int fd, uint32_t flags,
+ static inline void
+ pan_kmod_dev_cleanup(struct pan_kmod_dev *dev)
+ {
+-   if (dev->flags & PAN_KMOD_DEV_FLAG_OWNS_FD)
++   if (dev->flags & PAN_KMOD_DEV_FLAG_OWNS_FD) {
++#ifdef _WIN32
++      mtk_drm_close_fd(dev->fd);
++#else
+       close(dev->fd);
++#endif
++   }
+ 
+    util_dynarray_fini(&dev->pending_bo_syncs.array);
+    util_sparse_array_finish(&dev->handle_to_bo.array);
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index 7c87fe4..6c8a0f8 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -68,6 +68,10 @@ libpanvk_files = files(
+ )
+ libpanvk_files += [sha1_h]
+ 
++if host_machine.system() == 'windows'
++  libpanvk_files += files('win32_drm.c')
++endif
++
+ panvk_deps = []
+ panvk_flags = []
+ panvk_per_arch_libs = []
+@@ -236,6 +240,7 @@ libvulkan_panfrost = shared_library(
+   c_args : [no_override_init_args, panvk_flags, soong_compat_c_args],
+   link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
+   link_depends: vulkan_icd_link_depends,
++  vs_module_defs : host_machine.system() == 'windows' ? vulkan_api_def : [],
+   gnu_symbol_visibility : 'hidden',
+   install : true,
+ )
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index b519885..9428f5a 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -124,6 +124,9 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
+ #endif
+ #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
+    .EXT_acquire_xlib_display = true,
++#endif
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   .KHR_win32_surface = true,
+ #endif
+    .EXT_debug_report = true,
+    .EXT_debug_utils = true,
+@@ -215,6 +218,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+    panvk_debug_init();
+    pan_trace_init();
+ 
++#if HAVE_BUILD_ID
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(panvk_CreateInstance);
+    if (!note) {
+@@ -227,6 +231,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+       return panvk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                           "build-id too short.  It needs to be a SHA");
+    }
++#endif
+ 
+    pAllocator = pAllocator ?: vk_default_allocator();
+    instance = vk_zalloc(pAllocator, sizeof(*instance), 8,
+@@ -265,7 +270,12 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+    VG(VALGRIND_CREATE_MEMPOOL(instance, 0, false));
+ 
+    STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
++#if HAVE_BUILD_ID
+    copy_build_id_to_sha1(instance->driver_build_sha, note);
++#else
++   memset(instance->driver_build_sha, 0x4d, sizeof(instance->driver_build_sha));
++   memcpy(instance->driver_build_sha, "MTKMALI-PANVK-WIN", 17);
++#endif
+ 
+    *pInstance = panvk_instance_to_handle(instance);
+ 
+diff --git a/src/panfrost/vulkan/panvk_instance.h b/src/panfrost/vulkan/panvk_instance.h
+index 4b9a528..2c23ca5 100644
+--- a/src/panfrost/vulkan/panvk_instance.h
++++ b/src/panfrost/vulkan/panvk_instance.h
+@@ -42,7 +42,8 @@ extern uint64_t panvk_debug;
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_DISPLAY_KHR)
++    defined(VK_USE_PLATFORM_DISPLAY_KHR) || \
++    defined(VK_USE_PLATFORM_WIN32_KHR)
+ #define PANVK_USE_WSI_PLATFORM
+ #endif
+ 
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index f500314..fec50af 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -77,7 +77,11 @@ create_kmod_dev(struct panvk_physical_device *device,
+                 const struct panvk_instance *instance, drmDevicePtr drm_device)
+ {
+    const char *path = drm_device->nodes[DRM_NODE_RENDER];
++#ifdef _WIN32
++   int fd = mtk_drm_open_device();
++#else
+    int fd = open(path, O_RDWR | O_CLOEXEC);
++#endif
+    if (fd < 0) {
+       return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                           "failed to open device '%s'", path);
+@@ -110,6 +114,13 @@ get_drm_device_ids(struct panvk_physical_device *device,
+                    const struct panvk_instance *instance,
+                    drmDevicePtr drm_device)
+ {
++#ifdef _WIN32
++   (void)instance;
++   (void)drm_device;
++   /* Keep memory-budget accounting keyed to one Mali device. */
++   device->drm.render_rdev = (dev_t)0x4d414c49;
++   return VK_SUCCESS;
++#else
+    struct stat st;
+ 
+    if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
+@@ -129,6 +140,7 @@ get_drm_device_ids(struct panvk_physical_device *device,
+    }
+ 
+    return VK_SUCCESS;
++#endif
+ }
+ 
+ static void
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index a28094a..f241851 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -514,7 +514,11 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+       .priv = &device->vk.alloc,
+    };
+    device->kmod.dev = pan_kmod_dev_create(
++#ifdef _WIN32
++      mtk_drm_dup_fd(physical_device->kmod.dev->fd),
++#else
+       os_dupfd_cloexec(physical_device->kmod.dev->fd),
++#endif
+       physical_device->kmod.dev->flags, &device->kmod.allocator);
+ 
+    if (!device->kmod.dev) {
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+index 1b4acc0..5be3588 100644
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -28,6 +28,12 @@ panvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+ static bool
+ panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
+ {
++#ifdef _WIN32
++   /* The Windows shim presents through the Win32 WSI surface/swapchain. */
++   (void)pdevice;
++   (void)fd;
++   return true;
++#else
+    drmDevicePtr device;
+    if (drmGetDevice2(fd, 0, &device) != 0)
+       return false;
+@@ -38,6 +44,7 @@ panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
+    drmFreeDevice(&device);
+ 
+    return match;
++#endif
+ }
+ 
+ VkResult
+@@ -51,7 +58,15 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
+                             panvk_physical_device_to_handle(physical_device),
+                             panvk_wsi_proc_addr, &instance->vk.alloc, -1,
+                             &instance->drirc.options,
+-                            &(struct wsi_device_options){.sw_device = false});
++                            &(struct wsi_device_options){
++#ifdef _WIN32
++                               /* Use Mesa's Win32 GDI software present path:
++                                * PanVK has no D3D12 queue for DXGI composition. */
++                               .sw_device = true,
++#else
++                               .sw_device = false,
++#endif
++                            });
+    if (result != VK_SUCCESS)
+       return result;
+ 
+diff --git a/src/util/cache_ops.h b/src/util/cache_ops.h
+index 3ea796f..2cd1e93 100644
+--- a/src/util/cache_ops.h
++++ b/src/util/cache_ops.h
+@@ -41,7 +41,12 @@ util_has_cache_ops(void)
+    /* TODO: Port to MSVC if and when we have Windows hardware drivers that
+     * need cache flushing ops.
+     */
+-#if defined(_MSC_VER)
++#ifdef _MSC_VER
++   return false;
++#endif
++#if defined(_WIN32) && DETECT_ARCH_AARCH64
++   /* Windows ARM64 EL0 traps CTR_EL0 and dc cvac/dc civac. Use 64-byte
++    * nonCoherentAtomSize fallback and kernel cache management instead. */
+    return false;
+ #endif
+ 
+diff --git a/src/util/libdrm.h b/src/util/libdrm.h
+index 8876ebe..5bf797d 100644
+--- a/src/util/libdrm.h
++++ b/src/util/libdrm.h
+@@ -30,7 +30,7 @@
+ #ifndef LIBDRM_H
+ #define LIBDRM_H
+ 
+-#ifdef HAVE_LIBDRM
++#if defined(HAVE_LIBDRM) || defined(_WIN32)
+ #include <xf86drm.h>
+ #else
+ 
+diff --git a/src/util/libsync.h b/src/util/libsync.h
+index b22b75a..2268464 100644
+--- a/src/util/libsync.h
++++ b/src/util/libsync.h
+@@ -47,6 +47,33 @@
+ extern "C" {
+ #endif
+ 
++#if DETECT_OS_WINDOWS
++/* Windows PanVK shim: no Linux sync_file ioctls are used. */
++static inline int
++sync_wait(int fd, int timeout)
++{
++   (void)fd;
++   (void)timeout;
++   return 0;
++}
++
++static inline int
++sync_merge(const char *name, int fd1, int fd2)
++{
++   (void)name;
++   (void)fd1;
++   (void)fd2;
++   errno = ENOSYS;
++   return -1;
++}
++
++static inline bool
++sync_valid_fd(int fd)
++{
++   return fd >= 0;
++}
++#else /* DETECT_OS_WINDOWS */
++
+ #if DETECT_OS_ANDROID
+ /* On Android, rely on the system's libsync instead of rolling our own
+  * sync_wait() and sync_merge().  This gives us compatibility with pre-4.7
+@@ -205,6 +232,7 @@ static inline struct sync_file_info* sync_file_info(int32_t fd)
+ }
+ 
+ #endif /* DETECT_OS_ANDROID */
++#endif /* DETECT_OS_WINDOWS */
+ 
+ /* accumulate fd2 into fd1.  If *fd1 is not a valid fd then dup fd2,
+  * otherwise sync_merge() and close the old *fd1.  This can be used
+diff --git a/src/util/meson.build b/src/util/meson.build
+index 5e6ee3c..f567dec 100644
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -186,7 +186,7 @@ files_mesa_util = files(
+ 
+ libmesa_util_links = []
+ 
+-if host_machine.cpu_family() == 'aarch64' and cc.get_id() != 'msvc'
++if host_machine.cpu_family() == 'aarch64' and cc.get_id() != 'msvc' and host_machine.system() != 'windows'
+   files_mesa_util += files('cache_ops_aarch64.c')
+ elif host_machine.cpu_family() in ['x86', 'x86_64'] and cc.get_id() != 'msvc'
+   libmesa_util_clflush = static_library(
+@@ -316,7 +316,7 @@ deps_for_libmesa_util = [
+   idep_mesautilformat,
+ ]
+ 
+-if dep_libdrm.found()
++if dep_libdrm.found() or (host_machine.system() == 'windows' and with_panfrost_vk)
+   files_mesa_util += files('u_sync_provider.c', 'u_sync_provider.h')
+   deps_for_libmesa_util += dep_libdrm
+ endif
+diff --git a/src/util/os_mman.h b/src/util/os_mman.h
+index 1567ee7..73db3b8 100644
+--- a/src/util/os_mman.h
++++ b/src/util/os_mman.h
+@@ -42,6 +42,9 @@
+ 
+ #if DETECT_OS_POSIX
+ #  include <sys/mman.h>
++#elif DETECT_OS_WINDOWS
++#  include <stdint.h>
++#  include <sys/mman.h>
+ #else
+ #  error Unsupported OS
+ #endif
+@@ -50,8 +53,18 @@
+ extern "C" {
+ #endif
+ 
++#if DETECT_OS_WINDOWS
++
++void *mtk_drm_os_mmap(void *addr, size_t length, int prot, int flags,
++                      int fd, uint64_t offset);
++int mtk_drm_os_munmap(void *addr, size_t length);
++
++#define os_mmap(addr, length, prot, flags, fd, offset) \
++   mtk_drm_os_mmap((addr), (length), (prot), (flags), (fd), (uint64_t)(offset))
++#define os_munmap(addr, length) \
++   mtk_drm_os_munmap((addr), (length))
+ 
+-#if DETECT_OS_ANDROID && !defined(__LP64__)
++#elif DETECT_OS_ANDROID && !defined(__LP64__)
+ /* 32-bit needs mmap64 for 64-bit offsets */
+ #  define os_mmap(addr, length, prot, flags, fd, offset) \
+              mmap64(addr, length, prot, flags, fd, offset)
+diff --git a/src/util/u_sync_provider.h b/src/util/u_sync_provider.h
+index 1b556be..48b1d1c 100644
+--- a/src/util/u_sync_provider.h
++++ b/src/util/u_sync_provider.h
+@@ -37,7 +37,7 @@ struct util_sync_provider {
+    struct util_sync_provider * (*clone)(struct util_sync_provider *p);
+ };
+ 
+-#if HAVE_LIBDRM
++#if HAVE_LIBDRM || defined(_WIN32)
+ struct util_sync_provider * util_sync_provider_drm(int drm_fd);
+ #else
+ static inline struct util_sync_provider *
+diff --git a/src/vulkan/runtime/meson.build b/src/vulkan/runtime/meson.build
+index cdd7a93..5f338c9 100644
+--- a/src/vulkan/runtime/meson.build
++++ b/src/vulkan/runtime/meson.build
+@@ -56,7 +56,7 @@ vulkan_lite_runtime_deps = [
+   idep_vulkan_util,
+ ]
+ 
+-if dep_libdrm.found()
++if dep_libdrm.found() or (host_machine.system() == 'windows' and with_panfrost_vk)
+   vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
+   vulkan_lite_runtime_deps += dep_libdrm
+ endif
+diff --git a/src/vulkan/runtime/vk_drm_syncobj.c b/src/vulkan/runtime/vk_drm_syncobj.c
+index 57de98e..59b59ee 100644
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -23,7 +23,12 @@
+ 
+ #include "vk_drm_syncobj.h"
+ 
++#ifdef _WIN32
++#include <windows.h>
++#define sched_yield() SwitchToThread()
++#else
+ #include <sched.h>
++#endif
+ #include <xf86drm.h>
+ 
+ #include "drm-uapi/drm.h"
+diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
+index 474cd41..69ff0b5 100644
+--- a/src/vulkan/runtime/vk_image.c
++++ b/src/vulkan/runtime/vk_image.c
+@@ -111,7 +111,7 @@ vk_image_init(struct vk_device *device,
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_WINDOWS
+    image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
+ #endif
+ 
+@@ -196,7 +196,7 @@ vk_image_destroy(struct vk_device *device,
+    vk_object_free(device, alloc, image);
+ }
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_WINDOWS
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_GetImageDrmFormatModifierPropertiesEXT(UNUSED VkDevice device,
+                                                  VkImage _image,
+diff --git a/src/vulkan/runtime/vk_image.h b/src/vulkan/runtime/vk_image.h
+index 4518281..5417902 100644
+--- a/src/vulkan/runtime/vk_image.h
++++ b/src/vulkan/runtime/vk_image.h
+@@ -80,7 +80,7 @@ struct vk_image {
+    /* wsi_image_create_info::scanout */
+    bool wsi_legacy_scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_WINDOWS
+    /* VK_EXT_drm_format_modifier
+     *
+     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 2e56b68..0c3a46a 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2212,6 +2212,48 @@ wsi_AcquireNextImageKHR(VkDevice _device,
+                                                       pImageIndex);
+ }
+ 
++#if !defined(HAVE_LIBDRM) && defined(_WIN32)
++/* The Win32 GDI WSI path makes acquired images immediately available on the
++ * CPU.  Create a driver-native binary sync and signal it right away instead
++ * of using vk_sync_dummy_type: drivers such as PanVK require their queue wait
++ * syncs to be real driver sync objects (vk_drm_syncobj on Windows PanVK).
++ */
++static VkResult
++wsi_create_win32_ready_sync(struct vk_device *device,
++                            struct vk_sync **sync_out)
++{
++   const enum vk_sync_features req_features =
++      VK_SYNC_FEATURE_BINARY |
++      VK_SYNC_FEATURE_GPU_WAIT |
++      VK_SYNC_FEATURE_CPU_WAIT |
++      VK_SYNC_FEATURE_CPU_SIGNAL;
++   const struct vk_sync_type *sync_type = NULL;
++
++   for (const struct vk_sync_type *const *t =
++        device->physical->supported_sync_types; *t; t++) {
++      if ((req_features & ~(*t)->features) == 0) {
++         sync_type = *t;
++         break;
++      }
++   }
++
++   if (sync_type == NULL)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   VkResult result = vk_sync_create(device, sync_type, 0 /* flags */,
++                                    0 /* initial_value */, sync_out);
++   if (result != VK_SUCCESS)
++      return result;
++
++   result = vk_sync_signal(device, *sync_out, 0);
++   if (result != VK_SUCCESS) {
++      vk_sync_destroy(device, *sync_out);
++      *sync_out = NULL;
++   }
++   return result;
++}
++#endif
++
+ static VkResult
+ wsi_signal_semaphore_for_image(struct vk_device *device,
+                                const struct wsi_swapchain *chain,
+@@ -2235,6 +2277,11 @@ wsi_signal_semaphore_for_image(struct vk_device *device,
+                                        &semaphore->temporary);
+    if (result != VK_ERROR_FEATURE_NOT_PRESENT)
+       return result;
++#elif defined(_WIN32)
++   VkResult result = wsi_create_win32_ready_sync(device,
++                                                  &semaphore->temporary);
++   if (result != VK_ERROR_FEATURE_NOT_PRESENT)
++      return result;
+ #endif
+ 
+    return vk_sync_create(device, &vk_sync_dummy_type,
+@@ -2265,6 +2312,10 @@ wsi_signal_fence_for_image(struct vk_device *device,
+                                        &fence->temporary);
+    if (result != VK_ERROR_FEATURE_NOT_PRESENT)
+       return result;
++#elif defined(_WIN32)
++   VkResult result = wsi_create_win32_ready_sync(device, &fence->temporary);
++   if (result != VK_ERROR_FEATURE_NOT_PRESENT)
++      return result;
+ #endif
+ 
+    return vk_sync_create(device, &vk_sync_dummy_type,

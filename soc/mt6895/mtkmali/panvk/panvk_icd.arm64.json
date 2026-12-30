@@ -1,0 +1,8 @@
+{
+    "file_format_version": "1.0.1",
+    "ICD": {
+        "library_path": ".\\vulkan_panfrost.dll",
+        "api_version": "1.4.363",
+        "library_arch": "64"
+    }
+}

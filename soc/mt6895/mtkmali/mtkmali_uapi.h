@@ -40,6 +40,8 @@
 #define MTKMALI_IOCTL_GROUP_SUBMIT     MTKMALI_IOCTL(0x0B)
 #define MTKMALI_IOCTL_GROUP_GET_STATE  MTKMALI_IOCTL(0x0C)
 #define MTKMALI_IOCTL_SYNCOBJ_WAIT     MTKMALI_IOCTL(0x0D)
+#define MTKMALI_IOCTL_TILER_HEAP_CREATE  MTKMALI_IOCTL(0x0E)
+#define MTKMALI_IOCTL_TILER_HEAP_DESTROY MTKMALI_IOCTL(0x0F)
 
 /* DEV_QUERY types (aligned with DRM_PANTHOR_DEV_QUERY_*) */
 #define MTKMALI_DEV_QUERY_GPU_INFO             0u
@@ -250,5 +252,21 @@ typedef struct _MTKMALI_SYNCOBJ_WAIT {
     uint32_t timed_out; /* out: 1 if timeout */
     uint32_t pad;
 } MTKMALI_SYNCOBJ_WAIT;
+
+typedef struct _MTKMALI_TILER_HEAP_CREATE {
+    uint32_t vm_id;
+    uint32_t initial_chunk_count;
+    uint32_t chunk_size;
+    uint32_t max_chunks;
+    uint32_t target_in_flight;
+    uint32_t handle; /* out */
+    uint64_t tiler_heap_ctx_gpu_va; /* out */
+    uint64_t first_heap_chunk_gpu_va; /* out */
+} MTKMALI_TILER_HEAP_CREATE;
+
+typedef struct _MTKMALI_TILER_HEAP_DESTROY {
+    uint32_t handle;
+    uint32_t pad;
+} MTKMALI_TILER_HEAP_DESTROY;
 
 #endif /* MTKMALI_UAPI_H */
