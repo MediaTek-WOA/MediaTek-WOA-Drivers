@@ -1,0 +1,44 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %MfgName%
+DriverVer   = 12/30/2026,0.1.0.0
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+mtkmali.sys = 1
+
+[Manufacturer]
+%MfgName% = MTKMALI, NTARM64
+
+[MTKMALI.NTARM64]
+%DeviceDesc% = MtkMali_Install, ACPI\ARMG0610
+%DeviceDesc% = MtkMali_Install, ACPI\VEN_ARMG&DEV_0610
+
+[MtkMali_Install.NT]
+CopyFiles = MtkMali_CopyFiles
+
+[MtkMali_CopyFiles]
+mtkmali.sys
+
+[MtkMali_Install.NT.Services]
+AddService = mtkmali, 0x00000002, MtkMali_Service_Inst
+
+[MtkMali_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\mtkmali.sys
+
+[Strings]
+MfgName     = "ARM"
+DiskName    = "ARM Mali-G610 MC6 Driver Disk"
+DeviceDesc  = "ARM Mali-G610 MC6"
+ServiceDesc = "ARM Mali-G610 MC6 CSF Driver"

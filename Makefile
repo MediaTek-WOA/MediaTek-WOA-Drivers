@@ -21,7 +21,7 @@ LDFLAGS := /machine:arm64 /subsystem:native,10.00 /osversion:10.00 /driver:wdm \
 
 all: mt6895 yuechu rubens
 
-mt6895: $(OUTDIR)/mtkufs.sys $(OUTDIR)/mtkkeys.sys
+mt6895: $(OUTDIR)/mtkufs.sys $(OUTDIR)/mtkkeys.sys $(OUTDIR)/mtkmali.sys
 yuechu: $(OUTDIR)/syna3907.sys $(OUTDIR)/mtkbat.sys
 rubens: $(OUTDIR)/rubens/mtkbat.sys $(OUTDIR)/rubens/mtkkeys.sys $(OUTDIR)/rubens/stfts.sys
 
@@ -46,6 +46,12 @@ $(OUTDIR)/mtkkeys.obj: soc/mt6895/mtkkeys/mtkkeys.c common/include/win_wdm.h | $
 
 $(OUTDIR)/mtkkeys.sys: $(OUTDIR)/mtkkeys.obj
 	$(LD) $(LDFLAGS) $< $(LIBDIR)/hidclass.lib $(LIBDIR)/ntoskrnl.lib /out:$@
+
+$(OUTDIR)/mtkmali.obj: soc/mt6895/mtkmali/mtkmali.c common/include/win_wdm.h | $(OUTDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUTDIR)/mtkmali.sys: $(OUTDIR)/mtkmali.obj
+	$(LD) $(LDFLAGS) $< $(LIBDIR)/ntoskrnl.lib /out:$@
 
 $(OUTDIR)/syna3907.obj: devices/xiaomi/yuechu/syna3907/syna3907.c common/include/win_wdm.h | $(OUTDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
