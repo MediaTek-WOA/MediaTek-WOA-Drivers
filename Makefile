@@ -22,7 +22,7 @@ LDFLAGS := /machine:arm64 /subsystem:native,10.00 /osversion:10.00 /driver:wdm \
 all: mt6895 yuechu rubens
 
 mt6895: $(OUTDIR)/mtkufs.sys $(OUTDIR)/mtkkeys.sys $(OUTDIR)/mtkmali.sys $(OUTDIR)/mtkmali_test.exe
-yuechu: $(OUTDIR)/syna3907.sys $(OUTDIR)/mtkbat.sys
+yuechu: $(OUTDIR)/syna3907.sys $(OUTDIR)/mtkbat.sys $(OUTDIR)/mtkbl.sys $(OUTDIR)/mtkbl.exe
 rubens: $(OUTDIR)/rubens/mtkbat.sys $(OUTDIR)/rubens/mtkkeys.sys $(OUTDIR)/rubens/stfts.sys
 
 # Opt-in KMDF target, with its own WDK compiler and linker settings.
@@ -76,6 +76,24 @@ $(OUTDIR)/mtkbat.obj: devices/xiaomi/yuechu/mtkbat/mtkbat.c common/include/win_w
 
 $(OUTDIR)/mtkbat.sys: $(OUTDIR)/mtkbat.obj
 	$(LD) $(LDFLAGS) $< $(LIBDIR)/battc.lib $(LIBDIR)/ntoskrnl.lib /out:$@
+
+$(OUTDIR)/mtkbl.obj: devices/xiaomi/yuechu/mtkbl/mtkbl.c devices/xiaomi/yuechu/mtkbl/mtkbl_uapi.h common/include/win_wdm.h | $(OUTDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUTDIR)/mtkbl.sys: $(OUTDIR)/mtkbl.obj
+	$(LD) $(LDFLAGS) $< $(LIBDIR)/ntoskrnl.lib /out:$@
+
+$(OUTDIR)/mtkbl_kernel32.lib: devices/xiaomi/yuechu/mtkbl/mtkbl_cli.def | $(OUTDIR)
+	llvm-dlltool -m arm64 -k -d $< -l $@
+
+$(OUTDIR)/mtkbl_cli.obj: devices/xiaomi/yuechu/mtkbl/mtkbl_cli.c devices/xiaomi/yuechu/mtkbl/mtkbl_uapi.h | $(OUTDIR)
+	clang --target=aarch64-pc-windows-msvc -std=c11 -O2 -Wall -Wextra \
+	      -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+	      -c $< -o $@
+
+$(OUTDIR)/mtkbl.exe: $(OUTDIR)/mtkbl_cli.obj $(OUTDIR)/mtkbl_kernel32.lib
+	lld-link /machine:arm64 /subsystem:console /entry:mainCRTStartup /nodefaultlib \
+	         /out:$@ $< $(OUTDIR)/mtkbl_kernel32.lib
 
 $(OUTDIR)/rubens/mtkbat.obj: devices/xiaomi/rubens/mtkbat/mtkbat.c common/include/win_wdm.h | $(OUTDIR)/rubens
 	$(CC) $(CFLAGS) -c $< -o $@
