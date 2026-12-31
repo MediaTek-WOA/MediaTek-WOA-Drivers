@@ -1,19 +1,19 @@
-yunluo Mali-G57 MC2 RainBuyaowole 0.3.0.4 — 默认开机加载驱动包（无需 dryrun/授权）
+yunluo Mali-G57 MC2 RainBuyaowole 0.3.0.7 — 默认开机加载驱动包（无需 dryrun/授权）
 
 旧 0.2.7.1 的显示切换会黑屏。不要再启用 yunluomali，不要安装 yunluodod，也不要重新导入旧包。先确认不启用旧 GPU 驱动时可以进桌面、YUNB0001 按键驱动正常、仍能通过 USB 大容量模式或 WinPE 恢复。不要把这个诊断包注入启动镜像。保留可用的 UFS 和触控驱动。
 
 测试条件：Windows ARM64 19041 或更高、最新 yunluo GPU ACPI 资源和 YBTN 电源服务，系统已信任以前的开发测试证书并允许测试签名。检查日期：现场系统曾显示 2024 年，旧测试证书的有效期从 2026-10-30 11:53:57 UTC 开始。不要忽略 Windows 的签名、文件被篡改或散列错误；若出现请停止并保留 setupapi.dev.log。
 
 使用方法（每次只尝试一次）
-1. 将包内容放到 C:\yunluo-mali-trace-0304\，确认该目录直接包含 mali、gpu-tests、yunluo-watch.exe。旧 yunluomali 服务保持禁用。
-2. 双击配套桌面脚本 AutoTest-GPU-0304.cmd 并同意提权。0.3.0.4 已移除 300 秒易失租约与 --arm 授权门禁，开机自动加载。
-3. 仅更新 ACPI\ARMG0057\0，核实版本 0.3.0.4、服务 yunluomali_trace 及 DriverStore DLL 哈希。任何校验失败都应停止测试。
+1. 将包内容放到 C:\yunluo-mali-trace-0307\，确认该目录直接包含 mali、gpu-tests、yunluo-watch.exe。旧 yunluomali 服务保持禁用。
+2. 双击配套桌面脚本 AutoTest-GPU-0307.cmd 并同意提权。0.3.0.7 已移除 300 秒易失租约、--arm 与 MALI_WDDM_START_ONCE 单次启动锁，开机及热重载均自动加载。
+3. 仅更新 ACPI\ARMG0057\0，核实版本 0.3.0.7、服务 yunluomali_trace 及 DriverStore DLL 哈希。任何校验失败都应停止测试。
 4. 若黑屏，先等约 30 秒让观察器落盘。在有恢复手段的情况下再关机进入大容量模式，取回下列文件。不要连续重装；不保证 Windows 一定恢复屏幕，也不会自动卸载驱动。
 5. 设备和 DLL/SYS 哈希通过后先显示 3 秒橙蓝色块，记录当前主表面的颜色计数，再分别在 Mali 私有和共享 BGRA 纹理上做 D3D11 清屏、绘制及采样回读。看不见屏幕也无需操作。桌面日志中的 [SCAN] 是扫描输出取样，[GPU] 是 GPU 回读；两者都不能单独证明面板实际发光。
 
 采集（主日志是纯文本，UTC 时间）
-  %USERPROFILE%\Desktop\gpu-test-0304.log
-  C:\Windows\System32\LogFiles\YunluoUmd-0304.log
+  %USERPROFILE%\Desktop\gpu-test-0307.log
+  C:\Windows\System32\LogFiles\YunluoUmd-0307.log
   C:\Windows\System32\winevt\Logs\Application.evtx
   C:\Windows\System32\LogFiles\YunluoMali-0272.log
   C:\Windows\System32\LogFiles\YunluoDisplay-0272.log

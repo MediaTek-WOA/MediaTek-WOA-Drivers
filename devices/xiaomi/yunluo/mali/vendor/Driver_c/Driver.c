@@ -23,7 +23,7 @@
 #include "mtk_disp_soc.h"
 #endif
 
-#ifdef MALI_WDDM_START_ONCE
+#if defined(MALI_WDDM_START_ONCE) || defined(MALI_WDDM_STARTUP_TRACE_ETW_ONLY)
 #include <TraceLoggingProvider.h>
 TRACELOGGING_DEFINE_PROVIDER(MaliWddmProvider, "RennsProject.Mali.WDDM",
     (0xebf58fc1, 0x4e2d, 0x4a27, 0xa9, 0x9f, 0x0e, 0x18, 0x9f, 0xa3, 0xbe, 0xaa));
@@ -2966,7 +2966,7 @@ NTSTATUS DriverEntry(
 #endif
 
     DbgPrint("MaliWddm: DriverEntry - registering Mali-G57 render-only miniport\n");
-#ifdef MALI_WDDM_START_ONCE
+#if defined(MALI_WDDM_START_ONCE) || defined(MALI_WDDM_STARTUP_TRACE_ETW_ONLY)
     MaliStartupMark(MaliStartEtwRegister, 0, STATUS_PENDING);
     status = TraceLoggingRegister(MaliWddmProvider);
     MaliStartupMark(MaliStartDxgkInitialize, sizeof(initData), status);
@@ -2976,7 +2976,7 @@ NTSTATUS DriverEntry(
     MaliStartupMark(MaliDoneDxgkInitialize, initData.Version, status);
     if (!NT_SUCCESS(status)) YmTraceEnd();
     MALI_WDDM_TRACE("DriverEntry", 1, initData.Version, sizeof(initData), status);
-#ifdef MALI_WDDM_START_ONCE
+#if defined(MALI_WDDM_START_ONCE) || defined(MALI_WDDM_STARTUP_TRACE_ETW_ONLY)
     if (!NT_SUCCESS(status))
         TraceLoggingUnregister(MaliWddmProvider);
 #endif
@@ -3787,7 +3787,7 @@ NTSTATUS APIENTRY MtkWddmDxgkQueryCurrentFence(
 
 VOID APIENTRY MtkWddmDxgkUnload(VOID)
 {
-#ifdef MALI_WDDM_START_ONCE
+#if defined(MALI_WDDM_START_ONCE) || defined(MALI_WDDM_STARTUP_TRACE_ETW_ONLY)
     TraceLoggingUnregister(MaliWddmProvider);
 #endif
     DbgPrint("MaliWddm: DxgkUnload called\n");

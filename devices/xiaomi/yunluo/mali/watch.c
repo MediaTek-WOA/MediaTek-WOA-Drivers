@@ -100,14 +100,14 @@ static LONG arm(void)
 int main(int argc,char **argv)
 {
     if (argc!=2 || strcmp(argv[1],"--arm")) {
-        puts("Use yunluo-watch.exe --arm in an elevated terminal before ONE manual 0.3.0.4 driver update."); return 1;
+        puts("Use yunluo-watch.exe --arm in an elevated terminal before ONE manual 0.3.0.7 driver update."); return 1;
     }
     DEVINST id;
     if (locate(L"ACPI\\ARMG0057\\0",&id)!=CR_SUCCESS || locate(L"ACPI\\YUNB0001\\0",&id)!=CR_SUCCESS) {
         fputs("Missing yunluo GPU or PMIC provider. Not armed.\n",stderr);return 2;
     }
     observer=append_log(YM_OBSERVER_FILE);
-    if (observer==INVALID_HANDLE_VALUE || !logline(observer,"Observer 0.3.0.4 preflight")) {
+    if (observer==INVALID_HANDLE_VALUE || !logline(observer,"Observer 0.3.0.7 preflight")) {
         fprintf(stderr,"Observer log unavailable: %lu. Not armed.\n",GetLastError());return 3;
     }
     if (!(node(L"ACPI\\YUNB0001\\0","YBTN")&DN_STARTED)) {
@@ -115,7 +115,7 @@ int main(int argc,char **argv)
     }
     snapshot();
     HANDLE f=append_log(YM_TRACE_FILE);
-    if (f==INVALID_HANDLE_VALUE || !logline(f,"Observer: new attempt 0.3.0.4")) {
+    if (f==INVALID_HANDLE_VALUE || !logline(f,"Observer: new attempt 0.3.0.7")) {
         fprintf(stderr,"Kernel log unavailable: %lu. Not armed.\n",GetLastError());return 5;
     }
     CloseHandle(f);
