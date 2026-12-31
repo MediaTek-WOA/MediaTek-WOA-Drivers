@@ -94,6 +94,7 @@ static void Poll(WDFTIMER timer)
     KIRQL irql;
     BOOLEAN signal=FALSE;
     int source=0, ok=0, failed=c->state.write_failed;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,DPFLTR_INFO_LEVEL,"YBAT: All battery polls started by woaphone - rain.buyaowole\n");
     Gauge(dev,&fg);
     int absent=(fg.Valid&YFG_INFO) && (fg.Baton&2);
     if (!absent && yp_begin(&c->cc)) {

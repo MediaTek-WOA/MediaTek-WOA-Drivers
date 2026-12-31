@@ -25,6 +25,7 @@ static NTSTATUS Start(PVOID context, PDXGK_START_INFO info, PDXGKRNL_INTERFACE d
     DXGK_DISPLAY_INFORMATION post = {0};
     YG_SCREEN s;
     NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
+    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL, "yunluodod: You r on EL2 now - rain.buyaowole-woaphone-4k\n");
     *sources = *children = 0;
     YgLock(a);
     if (a->screen.front || dx->Size < RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DxgkCbAcquirePostDisplayOwnership) ||
