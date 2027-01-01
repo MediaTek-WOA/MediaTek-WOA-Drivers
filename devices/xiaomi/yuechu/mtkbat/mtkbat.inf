@@ -40,5 +40,5 @@ ServiceBinary  = %12%\mtkbat.sys
 [Strings]
 MfgName     = "Texas Instruments / MediaTek"
 DiskName    = "MT6895 Battery Driver Disk"
-DeviceDesc  = "TI BQ28Z610 Fuel Gauge Battery (MT6375)"
+DeviceDesc  = "TI BQ28Z610 Fuel Gauge Battery"
 ServiceDesc = "TI BQ28Z610 / MT6375 Battery Class Miniport"
