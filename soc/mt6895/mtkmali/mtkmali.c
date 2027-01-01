@@ -33,6 +33,10 @@
 #include "win_wdm.h"
 #include "mtkmali_uapi.h"
 
+#ifndef IRP_MJ_CLEANUP
+#define IRP_MJ_CLEANUP 0x12
+#endif
+
 typedef uint8_t   UINT8;
 typedef uint16_t  UINT16;
 typedef uint32_t  UINT32;
@@ -708,6 +712,13 @@ typedef struct _MTKMALI_CTRL_EXT {
 
 static PDEVICE_OBJECT    gMaliCtlDevice = NULL;
 static MTKMALI_CTRL_EXT *gMaliCtlExt = NULL;
+#ifdef MTKMALI_WDDM
+static PDRIVER_OBJECT    gMaliCtlDriver = NULL;
+static PDRIVER_DISPATCH  gMaliPrevCreate = NULL;
+static PDRIVER_DISPATCH  gMaliPrevClose = NULL;
+static PDRIVER_DISPATCH  gMaliPrevCleanup = NULL;
+static PDRIVER_DISPATCH  gMaliPrevIoctl = NULL;
+#endif
 
 /* ---- tiny helpers (no libc in kernel driver) ---- */
 
@@ -5587,7 +5598,23 @@ static NTSTATUS MtkMaliPower(PDEVICE_OBJECT Fdo, PIRP Irp)
 
 static NTSTATUS MtkMaliCreateClose(PDEVICE_OBJECT Fdo, PIRP Irp)
 {
+#ifdef MTKMALI_WDDM
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    PDRIVER_DISPATCH prev;
+
+    if (sp->MajorFunction == IRP_MJ_CREATE) {
+        prev = gMaliPrevCreate;
+    } else if (sp->MajorFunction == IRP_MJ_CLEANUP) {
+        prev = gMaliPrevCleanup;
+    } else {
+        prev = gMaliPrevClose;
+    }
+    if (Fdo != gMaliCtlDevice && prev != NULL && prev != MtkMaliCreateClose) {
+        return prev(Fdo, Irp);
+    }
+#else
     (void)Fdo;
+#endif
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -5629,6 +5656,11 @@ static NTSTATUS MtkMaliIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     if (gMaliCtlDevice != NULL && DeviceObject == gMaliCtlDevice) {
         return MtkMaliCtlIoctl(DeviceObject, Irp);
     }
+#ifdef MTKMALI_WDDM
+    if (gMaliPrevIoctl != NULL && gMaliPrevIoctl != MtkMaliIoctl) {
+        return gMaliPrevIoctl(DeviceObject, Irp);
+    }
+#endif
     Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -5672,6 +5704,216 @@ static NTSTATUS MtkMaliAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Pdo
     fdo->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
 }
+
+/* ---- WDDM KMDOD integration hooks (called from mtkmali_wddm.c) ---- */
+
+#ifdef MTKMALI_WDDM
+
+void MtkMaliWddmLog(const char *line)
+{
+    mali_log_line(line);
+}
+
+void *MtkMaliWddmAdapterCreate(PDEVICE_OBJECT Pdo)
+{
+    MTKMALI_DEV_EXT *ext = (MTKMALI_DEV_EXT *)ExAllocatePoolWithTag(
+        NonPagedPoolNx, sizeof(*ext), 0x694C4B4DU); /* 'iLKM' */
+    if (ext == NULL) {
+        return NULL;
+    }
+    mali_zero(ext, sizeof(*ext));
+    ext->Pdo = Pdo;
+    KeInitializeSpinLock(&ext->IrqLock[0]);
+    KeInitializeSpinLock(&ext->IrqLock[1]);
+    KeInitializeSpinLock(&ext->IrqLock[2]);
+    return ext;
+}
+
+NTSTATUS MtkMaliWddmAdapterStart(void *handle, void *resource_list)
+{
+    MTKMALI_DEV_EXT *ext = (MTKMALI_DEV_EXT *)handle;
+    PCM_RESOURCE_LIST res = (PCM_RESOURCE_LIST)resource_list;
+    PCM_PARTIAL_RESOURCE_LIST list;
+    ULONG i;
+    char b[256];
+    char *p;
+
+    if (ext == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (res != NULL && res->Count != 0) {
+        list = &res->List[0].PartialResourceList;
+        for (i = 0; i < list->Count; i++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &list->PartialDescriptors[i];
+            if (d->Type == CmResourceTypeMemory && ext->GpuBase == NULL) {
+                PVOID va = MmMapIoSpace(d->u.Memory.Start, d->u.Memory.Length, MmNonCached);
+                if (va != NULL) {
+                    ext->GpuBase = va;
+                    ext->GpuLen = d->u.Memory.Length;
+                }
+                p = b;
+                p = mali_str(p, "mtkmali: WDDM MMIO phys=");
+                p = mali_hex64(p, (UINT64)d->u.Memory.Start.QuadPart);
+                p = mali_str(p, " len=");
+                p = mali_hex32(p, d->u.Memory.Length);
+                p = mali_str(p, " mapped=");
+                p = mali_hex64(p, (UINT64)(UINT_PTR)va);
+                p = mali_str(p, "\r\n");
+                mali_log_line(b);
+            } else if (d->Type == CmResourceTypeInterrupt) {
+                p = b;
+                p = mali_str(p, "mtkmali: WDDM IRQ vector=");
+                p = mali_dec(p, d->u.Interrupt.Vector);
+                p = mali_str(p, " level=");
+                p = mali_dec(p, d->u.Interrupt.Level);
+                p = mali_str(p, " group=");
+                p = mali_dec(p, d->u.Interrupt.Group);
+                p = mali_str(p, " flags=");
+                p = mali_hex32(p, d->Flags);
+                p = mali_str(p, "\r\n");
+                mali_log_line(b);
+            }
+        }
+    }
+    if (ext->GpuBase == NULL) {
+        mali_log_line("mtkmali: WDDM FAIL no MMIO resource mapped\r\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    /* Quiesce the three IRQ blocks; dxgkrnl dispatches via DxgkDdiInterruptRoutine. */
+    mali_wr32(ext, REG_GPU_INT_MASK, 0U);
+    mali_wr32(ext, REG_MMU_INT_MASK, 0U);
+    mali_wr32(ext, REG_JOB_INT_MASK, 0U);
+    mali_wr32(ext, REG_GPU_INT_CLEAR, 0xFFFFFFFFU);
+    mali_wr32(ext, REG_MMU_INT_CLEAR, 0xFFFFFFFFU);
+    mali_wr32(ext, REG_JOB_INT_CLEAR, 0xFFFFFFFFU);
+    dsb_sy();
+
+    ext->ProbeOk = mali_probe(ext);
+    ext->ProbeDone = TRUE;
+    if (gMaliCtlExt != NULL) {
+        gMaliCtlExt->Ext = ext;
+    }
+    if (ext->ProbeOk) {
+        mali_log_line("mtkmali: WDDM CSF probe complete OK\r\n");
+    } else {
+        mali_log_line("mtkmali: WDDM CSF probe complete FAILED (display continues)\r\n");
+    }
+    return STATUS_SUCCESS;
+}
+
+void MtkMaliWddmAdapterStop(void *handle)
+{
+    MTKMALI_DEV_EXT *ext = (MTKMALI_DEV_EXT *)handle;
+    if (ext == NULL) {
+        return;
+    }
+    if (gMaliCtlExt != NULL && gMaliCtlExt->Ext == ext) {
+        gMaliCtlExt->Ext = NULL;
+    }
+    mali_stop_hardware(ext);
+    ext->ProbeDone = FALSE;
+    ext->ProbeOk = FALSE;
+}
+
+void MtkMaliWddmAdapterDestroy(void *handle)
+{
+    MTKMALI_DEV_EXT *ext = (MTKMALI_DEV_EXT *)handle;
+    if (ext == NULL) {
+        return;
+    }
+    MtkMaliWddmAdapterStop(ext);
+    ExFreePoolWithTag(ext, 0x694C4B4DU);
+}
+
+BOOLEAN MtkMaliWddmInterrupt(void *handle)
+{
+    return mali_common_isr(NULL, handle);
+}
+
+NTSTATUS MtkMaliWddmCreateControlDevice(PDRIVER_OBJECT DriverObject)
+{
+    UNICODE_STRING dev_name;
+    UNICODE_STRING link_name;
+    NTSTATUS st;
+
+    RtlInitUnicodeString(&dev_name, L"\\Device\\MtkMali0");
+    RtlInitUnicodeString(&link_name, L"\\DosDevices\\MtkMali0");
+    st = IoCreateDevice(DriverObject, sizeof(MTKMALI_CTRL_EXT), &dev_name,
+                        FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &gMaliCtlDevice);
+    if (NT_SUCCESS(st) && gMaliCtlDevice != NULL) {
+        gMaliCtlDevice->Flags |= DO_BUFFERED_IO;
+        gMaliCtlDevice->Flags &= ~DO_DEVICE_INITIALIZING;
+        gMaliCtlExt = (MTKMALI_CTRL_EXT *)gMaliCtlDevice->DeviceExtension;
+        mali_zero(gMaliCtlExt, sizeof(*gMaliCtlExt));
+        gMaliCtlExt->Magic = MALI_CTRL_MAGIC;
+        st = IoCreateSymbolicLink(&link_name, &dev_name);
+        if (!NT_SUCCESS(st)) {
+            DbgPrint("mtkmali: IoCreateSymbolicLink failed status=0x%08x\n", (UINT32)st);
+            IoDeleteDevice(gMaliCtlDevice);
+            gMaliCtlDevice = NULL;
+            gMaliCtlExt = NULL;
+        } else {
+            if (DriverObject->MajorFunction[IRP_MJ_CREATE] != MtkMaliCreateClose) {
+                gMaliPrevCreate = DriverObject->MajorFunction[IRP_MJ_CREATE];
+            }
+            if (DriverObject->MajorFunction[IRP_MJ_CLOSE] != MtkMaliCreateClose) {
+                gMaliPrevClose = DriverObject->MajorFunction[IRP_MJ_CLOSE];
+            }
+            if (DriverObject->MajorFunction[IRP_MJ_CLEANUP] != MtkMaliCreateClose) {
+                gMaliPrevCleanup = DriverObject->MajorFunction[IRP_MJ_CLEANUP];
+            }
+            if (DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] != MtkMaliIoctl) {
+                gMaliPrevIoctl = DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL];
+            }
+            gMaliCtlDriver = DriverObject;
+            DriverObject->MajorFunction[IRP_MJ_CREATE] = MtkMaliCreateClose;
+            DriverObject->MajorFunction[IRP_MJ_CLOSE] = MtkMaliCreateClose;
+            DriverObject->MajorFunction[IRP_MJ_CLEANUP] = MtkMaliCreateClose;
+            DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = MtkMaliIoctl;
+            DbgPrint("mtkmali: control device \\\\.\\MtkMali0 ready\n");
+        }
+    } else {
+        DbgPrint("mtkmali: IoCreateDevice control failed status=0x%08x\n", (UINT32)st);
+        st = STATUS_SUCCESS;
+    }
+    return st;
+}
+
+VOID MtkMaliWddmDeleteControlDevice(VOID)
+{
+    UNICODE_STRING link_name;
+    if (gMaliCtlDevice != NULL) {
+        RtlInitUnicodeString(&link_name, L"\\DosDevices\\MtkMali0");
+        (void)IoDeleteSymbolicLink(&link_name);
+        IoDeleteDevice(gMaliCtlDevice);
+        gMaliCtlDevice = NULL;
+        gMaliCtlExt = NULL;
+    }
+    if (gMaliCtlDriver != NULL) {
+        if (gMaliPrevCreate != NULL) {
+            gMaliCtlDriver->MajorFunction[IRP_MJ_CREATE] = gMaliPrevCreate;
+        }
+        if (gMaliPrevClose != NULL) {
+            gMaliCtlDriver->MajorFunction[IRP_MJ_CLOSE] = gMaliPrevClose;
+        }
+        if (gMaliPrevCleanup != NULL) {
+            gMaliCtlDriver->MajorFunction[IRP_MJ_CLEANUP] = gMaliPrevCleanup;
+        }
+        if (gMaliPrevIoctl != NULL) {
+            gMaliCtlDriver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = gMaliPrevIoctl;
+        }
+        gMaliCtlDriver = NULL;
+    }
+    gMaliPrevCreate = NULL;
+    gMaliPrevClose = NULL;
+    gMaliPrevCleanup = NULL;
+    gMaliPrevIoctl = NULL;
+}
+
+__declspec(dllexport) const void * const g_MtkRelocAnchor = (const void *)&MtkMaliWddmAdapterStart;
+
+#else /* !MTKMALI_WDDM: legacy Phase 3A WDM build (top-level Makefile) */
 
 static VOID MtkMaliUnload(PDRIVER_OBJECT DriverObject)
 {
@@ -5732,3 +5974,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 }
 
 __declspec(dllexport) const void * const g_MtkRelocAnchor = (const void *)&DriverEntry;
+
+#endif /* MTKMALI_WDDM */

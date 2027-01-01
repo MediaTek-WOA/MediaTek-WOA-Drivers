@@ -1,0 +1,76 @@
+;-------------------------------------------------------------------------------
+; mtkmali-display.inf - MediaTek MT6895 / ARM Mali-G610 MC6 KMDOD (WDDM 2.4)
+;
+; Minimal KMDOD Display-class install package aligned with the WDK
+; sampledisplay.inf: Display class GUID, FeatureScore, PnpLockdown and
+; Video load-order service.  Test-signed mtkmali.sys and mtkmali-display.cat
+; are expected in the package directory.
+;-------------------------------------------------------------------------------
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider    = %MfgName%
+DriverVer   = 01/01/2027,0.4.2.0
+CatalogFile = mtkmali-display.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+mtkmali.sys = 1
+
+[Manufacturer]
+%MfgName% = MTKMALI, NTARM64
+
+[MTKMALI.NTARM64]
+%DeviceDesc% = MtkMali_Install, ACPI\ARMG0610
+%DeviceDesc% = MtkMali_Install, ACPI\VEN_ARMG&DEV_0610
+
+[MtkMali_Install.NT]
+FeatureScore = F9
+CopyFiles = MtkMali_CopyFiles
+AddReg = MtkMali_Adapter
+
+[MtkMali_Adapter]
+HKR,,VgaCompatible,%REG_DWORD%,0
+HKR,,HardwareInformation.AdapterString,%REG_SZ%,"ARM Mali-G610 MC6"
+HKR,,HardwareInformation.ChipType,%REG_SZ%,"ARM Mali-G610 MC6 (Valhall)"
+HKR,,HardwareInformation.DacType,%REG_SZ%,"Integrated RAMDAC"
+HKR,,HardwareInformation.BiosString,%REG_SZ%,"MT6895"
+
+[MtkMali_Install.NT.Services]
+AddService = mtkmali, 0x00000002, MtkMali_Service_Inst, MtkMali_EventLog_Inst
+
+[MtkMali_CopyFiles]
+mtkmali.sys
+
+[MtkMali_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+LoadOrderGroup = Video
+ServiceBinary  = %12%\mtkmali.sys
+
+[MtkMali_EventLog_Inst]
+AddReg = MtkMali_EventLog_Inst.AddReg
+
+[MtkMali_EventLog_Inst.AddReg]
+HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
+HKR,,TypesSupported,%REG_DWORD%,7
+
+[Strings]
+MfgName       = "ARM"
+DiskName      = "ARM Mali-G610 MC6 WDDM Display Driver Disk"
+DeviceDesc    = "ARM Mali-G610 MC6"
+ServiceDesc   = "ARM Mali-G610 MC6 Display / CSF Driver"
+
+REG_SZ        = 0x00000000
+REG_EXPAND_SZ = 0x00020000
+REG_DWORD     = 0x00010001
