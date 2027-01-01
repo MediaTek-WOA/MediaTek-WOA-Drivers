@@ -33,7 +33,7 @@ yunluo_i2c.sys
 AddService = yunluo_i2c,0x00000002,Service
 
 [Service]
-DisplayName   = %Controller%
+DisplayName   = %ServiceDesc%
 ServiceType   = 1
 StartType     = 3
 ErrorControl  = 1
@@ -46,6 +46,7 @@ KmdfService = yunluo_i2c,Framework
 KmdfLibraryVersion = 1.15
 
 [Strings]
-Provider   = "MediaTek WOA Community"
-Controller = "Redmi Pad (yunluo) MT6789 I2C Controller"
-Disk       = "Yunluo I2C driver"
+Provider   = "MediaTek"
+Controller = "MediaTek MT6789 I2C Controller"
+ServiceDesc = "MediaTek MT6789 I2C Controller Miniport"
+Disk       = "MT6789 I2C Driver Disk"

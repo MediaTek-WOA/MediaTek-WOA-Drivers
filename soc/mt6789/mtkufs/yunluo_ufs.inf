@@ -35,6 +35,6 @@ AddReg=StorportSettings
 HKR,"Parameters","BusType",0x00010001,0x00000013
 HKR,"Parameters","IoTimeoutValue",0x00010001,30
 [Strings]
-Provider="yunluo local development"
-Description="yunluo MT6789 UFS - LUN0/1 RAM write protection"
-DiskName="yunluo UFS RAM write protection"
+Provider="MediaTek"
+Description="MediaTek MT6789 UFS Host Controller (LUN0/1 write-protected)"
+DiskName="MT6789 UFS Host Controller Driver Disk"

@@ -38,7 +38,7 @@ HKR,,"TouchRotation",0x00010001,0
 AddService=yunluo_touch_hid,0x00000002,Touch.Service
 AddService=mshidkmdf,0,Touch.HidFilterService
 [Touch.Service]
-DisplayName=%Description%
+DisplayName=%ServiceDesc%
 ServiceType=1
 StartType=3
 ErrorControl=1
@@ -55,6 +55,7 @@ KmdfService=yunluo_touch_hid,Touch.Wdf
 KmdfLibraryVersion=1.15
 
 [Strings]
-Provider="yunluo local touch"
-Description="yunluo NT36523 HID Touchscreen"
-Disk="yunluo touch test package"
+Provider="Novatek"
+Description="Novatek NT36523 HID Touchscreen"
+ServiceDesc="Novatek NT36523 HID Touchscreen Miniport"
+Disk="Novatek NT36523 Touch Driver Disk"

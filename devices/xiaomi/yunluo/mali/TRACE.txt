@@ -1,4 +1,4 @@
-yunluo Mali-G57 MC2 RainBuyaowole 0.3.0.7 — 默认开机加载驱动包（无需 dryrun/授权）
+yunluo Mali-G57 MC2 (MT6789) 0.3.0.7 — 默认开机加载驱动包（无需 dryrun/授权）
 
 旧 0.2.7.1 的显示切换会黑屏。不要再启用 yunluomali，不要安装 yunluodod，也不要重新导入旧包。先确认不启用旧 GPU 驱动时可以进桌面、YUNB0001 按键驱动正常、仍能通过 USB 大容量模式或 WinPE 恢复。不要把这个诊断包注入启动镜像。保留可用的 UFS 和触控驱动。
 

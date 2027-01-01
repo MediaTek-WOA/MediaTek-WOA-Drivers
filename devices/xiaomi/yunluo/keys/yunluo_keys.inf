@@ -16,7 +16,7 @@ PnpLockdown = 1
 %Buttons% = Keys, ACPI\VEN_YUNB&DEV_0001
 
 [SourceDisksNames]
-1 = %Buttons%
+1 = %Disk%
 
 [SourceDisksFiles]
 yunluo_keys.sys = 1
@@ -46,12 +46,14 @@ KmdfLibraryVersion = 1.15
 AddService = yunluo_keys, 0x00000002, KeysService
 
 [KeysService]
-DisplayName = %Buttons%
+DisplayName = %ServiceDesc%
 ServiceType = 1
 StartType = 3
 ErrorControl = 1
 ServiceBinary = %13%\yunluo_keys.sys
 
 [Strings]
-Provider = "MediaTek-WOA"
-Buttons = "Redmi Pad (yunluo) Power and Volume Buttons"
+Provider = "MediaTek"
+Buttons = "MediaTek MT6366 Power & Volume Buttons"
+ServiceDesc = "MediaTek MT6366 Buttons HID Miniport"
+Disk = "MT6789 Buttons Driver Disk"

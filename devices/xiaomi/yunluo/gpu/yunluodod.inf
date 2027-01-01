@@ -34,13 +34,14 @@ yunluodod.sys
 AddService=yunluodod,0x00000002,DisplayService
 
 [DisplayService]
-DisplayName=%Description%
+DisplayName=%ServiceDesc%
 ServiceType=1
 StartType=3
 ErrorControl=1
 ServiceBinary=%13%\yunluodod.sys
 
 [Strings]
-Provider="MediaTek WOA Community"
-Description="Yunluo UEFI Display (WDDM Display-Only)"
-Disk="Yunluo Display Driver"
+Provider="MediaTek"
+Description="MediaTek MT6789 Display-Only Driver (WDDM)"
+ServiceDesc="MediaTek MT6789 Display-Only Miniport (WDDM)"
+Disk="MT6789 Display Driver Disk"

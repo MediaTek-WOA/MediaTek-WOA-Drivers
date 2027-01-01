@@ -52,7 +52,7 @@ HKR,,UserModeDriverNameWow,0x00010000,"d3d10warp.dll","d3d10warp.dll","d3d10warp
 AddService=yunluomali_trace,0x00000002,Mali.Service
 
 [Mali.Service]
-DisplayName=%Gpu%
+DisplayName=%ServiceDesc%
 ServiceType=1
 StartType=3
 ErrorControl=1
@@ -60,6 +60,7 @@ LoadOrderGroup=Video
 ServiceBinary=%13%\yunluomali.sys
 
 [Strings]
-Provider="MediaTek-WOA"
-Gpu="yunluo Mali-G57 MC2 RainBuyaowole"
-Media="yunluo GPU driver"
+Provider="ARM / MediaTek"
+Gpu="ARM Mali-G57 MC2 GPU (MT6789)"
+ServiceDesc="ARM Mali-G57 MC2 WDDM Miniport (MT6789)"
+Media="ARM Mali-G57 MC2 Graphics Driver Disk"

@@ -16,7 +16,7 @@ PnpLockdown = 1
 %Battery% = Power, ACPI\VEN_YBAT&DEV_0001
 
 [SourceDisksNames]
-1 = %Battery%
+1 = %Disk%
 
 [SourceDisksFiles]
 yunluo_power.sys = 1
@@ -34,7 +34,7 @@ yunluo_power.sys
 AddService = yunluo_power, 0x00000002, PowerService
 
 [PowerService]
-DisplayName = %Battery%
+DisplayName = %ServiceDesc%
 ServiceType = 1
 StartType = 3
 ErrorControl = 1
@@ -47,5 +47,7 @@ KmdfService = yunluo_power, Framework
 KmdfLibraryVersion = 1.15
 
 [Strings]
-Provider = "MediaTek-WOA"
-Battery = "Redmi Pad (yunluo) Battery and BQ25890 Charger"
+Provider = "Texas Instruments / MediaTek"
+Battery = "MediaTek MT6366 Fuel Gauge Battery (TI BQ25890 Charger)"
+ServiceDesc = "MT6366 FGADC / TI BQ25890 Battery Class Miniport"
+Disk = "MT6789 Battery Driver Disk"

@@ -166,7 +166,7 @@ static NTSTATUS QueryStatus(PVOID ctx, ULONG tag, PBATTERY_STATUS out)
 static NTSTATUS QueryInfo(PVOID ctx, ULONG tag, BATTERY_QUERY_INFORMATION_LEVEL level,
                           LONG atRate, PVOID buf, ULONG size, PULONG used)
 {
-    static const WCHAR name[]=L"Redmi Pad (yunluo) Li-poly";
+    static const WCHAR name[]=L"MT6366-BQ25890";
     static const WCHAR unique[]=L"YBAT0001-0";
     static const BATTERY_REPORTING_SCALE scale={YP_MWH/100,YP_MWH};
     BATTERY_INFORMATION info={0};

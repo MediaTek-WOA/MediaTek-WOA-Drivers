@@ -50,13 +50,13 @@ devices/
 
 | 层级 | ACPI ID | 驱动文件 | 设备名称 | 供应商 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `soc/mt6789` | `ACPI\MTK0F01` | `yunluo_ufs.sys` | Redmi Pad UFS | MediaTek | r9（0.9.0.0）源码。LUN2 直通读写，LUN0/1 写入仅保存在内存中 |
-| `devices/xiaomi/yunluo` | `ACPI\YUNT0001` | `yunluo_touch_hid.sys` | NT36523 HID 触摸屏 | Novatek | v1.0.0.0 此前已在 WinPE 实机验证 |
-| `devices/xiaomi/yunluo/mali` | `ACPI\ARMG0057` | `yunluomali.sys`（搭配 `umd/` 的 `yunluo_mali_umd.dll`） | yunluo Mali-G57 MC2 RainBuyaowole（WDDM 2.7/2.9 + MT6789 显示） | ARM / MediaTek | `0.3.0.4` 源码（默认开机加载，已移除 dryrun/租约）。`0.3.0.2` 已首次点亮 Win11 桌面并通过 D3D11 回读与 ~89 Hz；`0.3.0.4` 修复了 `0.3.0.3` 的 `State.h` 崩溃。缺字与 60/90 Hz 切换仍在排查中。`mali/vendor/` 内第三方核心采用 MIT 许可（见 `mali/vendor/LICENSE/LICENSE`） |
-| `devices/xiaomi/yunluo/keys` | `ACPI\YUNB0001` | `yunluo_keys.sys` | Redmi Pad 按键与 PMIC 服务 | MediaTek / Community | `0.1.0.0` 源码（`yunluomali` 与 `yunluo_power` 依赖） |
-| `devices/xiaomi/yunluo/power` | `ACPI\YBAT0001` | `yunluo_power.sys` | Redmi Pad 电池与充电管理（I2C0/5） | Community | `0.1.0.0` 实验源码（依赖 `yunluo_keys`；未实现快充/完整热策略） |
-| `devices/xiaomi/yunluo/i2c` | `ACPI\YUNI0001` | `yunluo_i2c.sys` | Redmi Pad MT6789 I2C 控制器 | Community | `1.0.0.0` 实验源码 |
-| `devices/xiaomi/yunluo/gpu` | `ACPI\ARMG0057` | `yunluodod.sys` | Redmi Pad 仅显示驱动（旧版） | Community | `0.1.0.0` 实验源码；切勿与 `mali/yunluomali.inf` 同时安装 |
+| `soc/mt6789` | `ACPI\MTK0F01` | `yunluo_ufs.sys` | MediaTek MT6789 UFS Host Controller (LUN0/1 write-protected) | MediaTek | r9（0.9.0.0）源码。LUN2 直通读写，LUN0/1 写入仅保存在内存中 |
+| `devices/xiaomi/yunluo` | `ACPI\YUNT0001` | `yunluo_touch_hid.sys` | Novatek NT36523 HID Touchscreen | Novatek | v1.0.0.0 此前已在 WinPE 实机验证 |
+| `devices/xiaomi/yunluo/mali` | `ACPI\ARMG0057` | `yunluomali.sys`（搭配 `umd/` 的 `yunluo_mali_umd.dll`） | ARM Mali-G57 MC2 GPU (MT6789) | ARM / MediaTek | `0.3.0.7` UMD 源码。`0.3.0.2` 已首次点亮 Win11 桌面并通过 D3D11 回读与 ~89 Hz；UMD 已修复 DirectWrite / D2D 文字不渲染（按输入布局为整数 VS 顶点输入定型）。60/90 Hz 切换仍在排查中。`mali/vendor/` 内第三方核心采用 MIT 许可（见 `mali/vendor/LICENSE/LICENSE`） |
+| `devices/xiaomi/yunluo/keys` | `ACPI\YUNB0001` | `yunluo_keys.sys` | MediaTek MT6366 Power & Volume Buttons | MediaTek | `0.1.0.0` 源码（`yunluomali` 与 `yunluo_power` 依赖） |
+| `devices/xiaomi/yunluo/power` | `ACPI\YBAT0001` | `yunluo_power.sys` | MediaTek MT6366 Fuel Gauge Battery (TI BQ25890 Charger) | Texas Instruments / MediaTek | `0.1.0.0` 实验源码（依赖 `yunluo_keys`；未实现快充/完整热策略） |
+| `devices/xiaomi/yunluo/i2c` | `ACPI\YUNI0001` | `yunluo_i2c.sys` | MediaTek MT6789 I2C Controller | MediaTek | `1.0.0.0` 实验源码 |
+| `devices/xiaomi/yunluo/gpu` | `ACPI\ARMG0057` | `yunluodod.sys` | MediaTek MT6789 Display-Only Driver (WDDM) | MediaTek | `0.1.0.0` 实验源码；切勿与 `mali/yunluomali.inf` 同时安装 |
 | `devices/xiaomi/yunluo/connectivity` | — | KMDF 源码 | Redmi Pad BTIF / 连接传输层 | Community | 实验源码与主机测试 |
 | `soc/mt6895` | `ACPI\MTKU0001` | `mtkufs.sys` | MediaTek MT6895 UFS 3.1 Host Controller | MediaTek | 已启动；已枚举真实型号与 256 GB（`SAMSUNG KLUEG8UHGC-B0E1`）；单段 DMA 已验证 |
 | `soc/mt6895` | `ACPI\MTKK0001` | `mtkkeys.sys` | MediaTek MT6363 Power & Volume Buttons | MediaTek | 正常可用（电源/音量键实机验证通过） |
