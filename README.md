@@ -29,6 +29,7 @@ devices/
     ├── yunluo/                  # Redmi Pad (MT6789)
     │   ├── nt36523/             # Novatek GPIO SPI touchscreen
     │   ├── mali/                # Mali-G57 MC2 WDDM KMD (yunluomali_trace), display & tests
+    │   ├── umd/                 # Mali-G57 MC2 UMD (Mesa 26.3 Panfrost d3d10umd, runtime & build scripts)
     │   ├── gpu/                 # Legacy experimental DOD driver (yunluodod)
     │   ├── keys/                # PMIC & Power/Volume buttons (YUNB0001)
     │   ├── power/               # Fuel gauge & I2C0/5 charging (YBAT0001)
@@ -51,7 +52,7 @@ devices/
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `soc/mt6789` | `ACPI\MTK0F01` | `yunluo_ufs.sys` | Redmi Pad UFS | MediaTek | r9 (0.9.0.0) source. LUN2 uses direct I/O. Writes to LUN0/1 are volatile. |
 | `devices/xiaomi/yunluo` | `ACPI\YUNT0001` | `yunluo_touch_hid.sys` | NT36523 HID touchscreen | Novatek | v1.0.0.0 previously verified in WinPE |
-| `devices/xiaomi/yunluo/mali` | `ACPI\ARMG0057` | `yunluomali.sys` (+ external `yunluo_mali_umd.dll`) | yunluo Mali-G57 MC2 RainBuyaowole (WDDM 2.7/2.9 + MT6789 display) | ARM / MediaTek | `0.3.0.4` source (default boot-load, no dryrun/lease). `0.3.0.2` displayed Win11 desktop with D3D11 readback pass and ~89 Hz; `0.3.0.4` fixes `0.3.0.3` `State.h` crash. Missing glyphs & 60/90 Hz switching WIP. Vendored core under MIT (`mali/vendor/LICENSE/LICENSE`). |
+| `devices/xiaomi/yunluo/mali` | `ACPI\ARMG0057` | `yunluomali.sys` (+ `umd/` `yunluo_mali_umd.dll`) | yunluo Mali-G57 MC2 RainBuyaowole (WDDM 2.7/2.9 + MT6789 display) | ARM / MediaTek | `0.3.0.4` source (default boot-load, no dryrun/lease). `0.3.0.2` displayed Win11 desktop with D3D11 readback pass and ~89 Hz; `0.3.0.4` fixes `0.3.0.3` `State.h` crash. Missing glyphs & 60/90 Hz switching WIP. Vendored core under MIT (`mali/vendor/LICENSE/LICENSE`). |
 | `devices/xiaomi/yunluo/keys` | `ACPI\YUNB0001` | `yunluo_keys.sys` | Redmi Pad Keys & PMIC service | MediaTek / Community | `0.1.0.0` source (required by `yunluomali` and `yunluo_power`) |
 | `devices/xiaomi/yunluo/power` | `ACPI\YBAT0001` | `yunluo_power.sys` | Redmi Pad Battery & Charger (I2C0/5) | Community | `0.1.0.0` experimental source (depends on `yunluo_keys`; no fast-charge/full thermal policy yet) |
 | `devices/xiaomi/yunluo/i2c` | `ACPI\YUNI0001` | `yunluo_i2c.sys` | Redmi Pad MT6789 I2C Controller | Community | `1.0.0.0` experimental source |
@@ -69,7 +70,7 @@ devices/
 
 ## Building
 
-The yunluo sources use the ARM64 WDK 26100 separately from the Makefile targets below. Touch requires KMDF 1.15 and an external `nt36523_fw01.h` defining `kNvtFw01` from the yunluo L83 firmware. `devices/xiaomi/yunluo/mali` is packaged via `devices/xiaomi/yunluo/package.py` using the `yunluomali_trace` service (keep the legacy `yunluomali` service disabled) and pairs with an out-of-tree ARM64 Mesa Panfrost `d3d10umd` build (`yunluo_mali_umd.dll`). See `devices/xiaomi/yunluo/TESTING.txt` and `devices/xiaomi/yunluo/mali/TRACE.txt` for safety and recovery notes.
+The yunluo sources use the ARM64 WDK 26100 separately from the Makefile targets below. Touch requires KMDF 1.15 and an external `nt36523_fw01.h` defining `kNvtFw01` from the yunluo L83 firmware. `devices/xiaomi/yunluo/mali` is packaged via `devices/xiaomi/yunluo/package.py` using the `yunluomali_trace` service (keep the legacy `yunluomali` service disabled) and pairs with the ARM64 Mesa Panfrost `d3d10umd` UMD source in `devices/xiaomi/yunluo/umd` (`yunluo_mali_umd.dll`). See `devices/xiaomi/yunluo/TESTING.txt` and `devices/xiaomi/yunluo/mali/TRACE.txt` for safety and recovery notes.
 
 > **Warning (KMDF / Error 39 / 487):** Do **not** link KMDF drivers (e.g. `yunluo_touch_hid.sys`) with LLVM `lld-link` 18/20. WDK `wdfdriverentry.lib` (`stub.obj`) contains `.impcall` (`Imp_Call_V1`) metadata that older `lld-link` leaves unconsumed in the final `.sys` (with `LoadConfig.DynamicValueRelocTable = 0`), causing Windows to reject the image with **Code 39** / `sc start` **error 487**. Link KMDF `.sys` binaries with Microsoft ARM64 `link.exe` (`Hostx64\arm64\link.exe` from MSVC Build Tools / EWDK) and verify that the final `.sys` has no `.impcall` section.
 

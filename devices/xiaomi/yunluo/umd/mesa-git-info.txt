@@ -1,0 +1,49 @@
+commit d49ebef13186ddc4a0219dd79fc4c70b56b01b85
+Author: Dylan Baker <dylan.c.baker@intel.com>
+Date:   Mon Dec 21 19:14:20 2026 -0800
+
+    docs: update calendar for 26.3.3
+ M meson.build
+ M src/gallium/auxiliary/nir/tgsi_to_nir.c
+ M src/gallium/auxiliary/renderonly/renderonly.c
+ M src/gallium/auxiliary/renderonly/renderonly.h
+ M src/gallium/drivers/panfrost/meson.build
+ M src/gallium/drivers/panfrost/pan_blend_cso.h
+ M src/gallium/drivers/panfrost/pan_blitter.c
+ M src/gallium/drivers/panfrost/pan_bo.c
+ M src/gallium/drivers/panfrost/pan_bo.h
+ M src/gallium/drivers/panfrost/pan_cmdstream.c
+ M src/gallium/drivers/panfrost/pan_context.c
+ M src/gallium/drivers/panfrost/pan_context.h
+ M src/gallium/drivers/panfrost/pan_device.c
+ M src/gallium/drivers/panfrost/pan_device.h
+ M src/gallium/drivers/panfrost/pan_disk_cache.c
+ M src/gallium/drivers/panfrost/pan_fb_preload.c
+ M src/gallium/drivers/panfrost/pan_fb_preload.h
+ M src/gallium/drivers/panfrost/pan_jm.c
+ M src/gallium/drivers/panfrost/pan_job.c
+ M src/gallium/drivers/panfrost/pan_job.h
+ M src/gallium/drivers/panfrost/pan_mempool.c
+ M src/gallium/drivers/panfrost/pan_mempool.h
+ M src/gallium/drivers/panfrost/pan_mod_conv_cso.h
+ M src/gallium/drivers/panfrost/pan_public.h
+ M src/gallium/drivers/panfrost/pan_resource.c
+ M src/gallium/drivers/panfrost/pan_screen.c
+ M src/panfrost/compiler/bifrost/bi_opcodes.h.py
+ M src/panfrost/compiler/bifrost/bifrost.h
+ M src/panfrost/compiler/bifrost/bifrost_compile.c
+ M src/panfrost/compiler/bifrost/compiler.h
+ M src/panfrost/compiler/bifrost/valhall/va_lower_split_64bit.c
+ M src/panfrost/compiler/bifrost/valhall/va_optimize.c
+ M src/panfrost/compiler/bifrost/valhall/va_pack.c
+ M src/panfrost/compiler/bifrost/valhall/valhall.h
+ M src/panfrost/compiler/pan_compiler.h
+ M src/panfrost/compiler/pan_nir.h
+ M src/panfrost/lib/kmod/panfrost_kmod.c
+ M src/panfrost/lib/kmod/panfrost_kmod.h
+ M src/panfrost/lib/pan_blend.h
+ M src/panfrost/lib/pan_trace.c
+ M src/util/blake3/blake3_neon.c
+ M src/util/libsync.h
+ M src/util/os_mman.h
+?? src/gallium/frontends/d3d10umd/

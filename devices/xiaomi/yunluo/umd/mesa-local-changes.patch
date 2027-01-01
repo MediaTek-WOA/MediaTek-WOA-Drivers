@@ -1,0 +1,4625 @@
+diff --git a/meson.build b/meson.build
+index 7fe7b53..423b39b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1075,6 +1075,7 @@ if with_gallium_rusticl or with_microsoft_clc
+ endif
+ 
+ with_gfx_compute = [
++  with_gallium_panfrost,
+   with_any_opengl,
+   with_any_vk,
+   with_clc,
+diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.c b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+index 5f26e7c..7bd3698 100644
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -43,6 +43,10 @@
+ #include "tgsi/tgsi_scan.h"
+ #include "tgsi/tgsi_from_mesa.h"
+ 
++#ifdef YUNLUO_MSVC_COMPAT_H
++extern void __cdecl yunluo_umd_trace(const char *fmt, ...);
++#endif
++
+ #define SWIZ(X, Y, Z, W) (unsigned[4]){      \
+       TGSI_SWIZZLE_##X,                      \
+       TGSI_SWIZZLE_##Y,                      \
+@@ -98,6 +102,9 @@ struct ttn_compile {
+    bool cap_images_as_deref;
+    bool cap_integers;
+    bool cap_tg4_component_in_swizzle;
++#ifdef YUNLUO_MSVC_COMPAT_H
++   unsigned sample_count, fetch_count;
++#endif
+ };
+ 
+ #define ttn_swizzle(b, src, x, y, z, w) \
+@@ -803,6 +810,7 @@ ttn_get_src(struct ttn_compile *c, struct tgsi_full_src_register *tgsi_fsrc,
+    if (tgsi_src->File == TGSI_FILE_NULL) {
+       return nir_imm_float(b, 0.0);
+    } else if (tgsi_src->File == TGSI_FILE_SAMPLER ||
++              tgsi_src->File == TGSI_FILE_SAMPLER_VIEW ||
+               tgsi_src->File == TGSI_FILE_IMAGE ||
+               tgsi_src->File == TGSI_FILE_BUFFER) {
+       /* Only the index of the resource gets used in texturing, and it will
+@@ -1096,8 +1104,37 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+    nir_tex_instr *instr;
+    nir_texop op;
+    unsigned num_srcs, samp = 1, sview, i;
++   const unsigned opcode = tgsi_inst->Instruction.Opcode;
++   const bool separate = opcode == TGSI_OPCODE_SAMPLE ||
++                         opcode == TGSI_OPCODE_SAMPLE_I;
++   unsigned target = tgsi_inst->Texture.Texture;
++
++   if (separate) {
++      const struct tgsi_src_register *view = &tgsi_inst->Src[1].Register;
++      const struct tgsi_src_register *sampler = &tgsi_inst->Src[2].Register;
++      sview = view->Index;
++      if (view->File != TGSI_FILE_SAMPLER_VIEW || view->Indirect ||
++          sview >= ARRAY_SIZE(c->scan->sampler_targets) ||
++          sview >= c->num_samp_types ||
++          (opcode == TGSI_OPCODE_SAMPLE &&
++           (sampler->File != TGSI_FILE_SAMPLER || sampler->Indirect ||
++            (unsigned)sampler->Index >= PIPE_MAX_SAMPLERS))) {
++#ifdef YUNLUO_MSVC_COMPAT_H
++         yunluo_umd_trace("TTN invalid binding: op=%u view=%u", opcode, sview);
++#endif
++         UNREACHABLE("invalid TGSI sampler view");
++      }
++      target = c->scan->sampler_targets[sview];
++#ifdef YUNLUO_MSVC_COMPAT_H
++      c->sample_count += opcode == TGSI_OPCODE_SAMPLE;
++      c->fetch_count += opcode == TGSI_OPCODE_SAMPLE_I;
++#endif
++   }
+ 
+-   switch (tgsi_inst->Instruction.Opcode) {
++   switch (opcode) {
++   case TGSI_OPCODE_SAMPLE:
++      samp = 2;
++      FALLTHROUGH;
+    case TGSI_OPCODE_TEX:
+       op = nir_texop_tex;
+       num_srcs = 1;
+@@ -1129,14 +1166,14 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+       num_srcs = 2;
+       samp = 2;
+       break;
++   case TGSI_OPCODE_SAMPLE_I:
+    case TGSI_OPCODE_TXF:
+-      if (tgsi_inst->Texture.Texture == TGSI_TEXTURE_2D_MSAA ||
+-          tgsi_inst->Texture.Texture == TGSI_TEXTURE_2D_ARRAY_MSAA) {
++      if (target == TGSI_TEXTURE_2D_MSAA || target == TGSI_TEXTURE_2D_ARRAY_MSAA) {
+          op = nir_texop_txf_ms;
+       } else {
+          op = nir_texop_txf;
+       }
+-      num_srcs = 2;
++      num_srcs = (separate && target == TGSI_TEXTURE_BUFFER) ? 1 : 2;
+       break;
+    case TGSI_OPCODE_TXD:
+       op = nir_texop_txd;
+@@ -1171,7 +1208,8 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+    }
+ 
+    /* Deref sources */
+-   num_srcs += 2;
++   if (!separate)
++      num_srcs += 2;
+ 
+    num_srcs += tgsi_inst->Texture.NumOffsets;
+ 
+@@ -1179,8 +1217,7 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+    instr->op = op;
+    instr->can_speculate = true; /* No shaders come from SPIR-V or GLSL. */
+ 
+-   get_texture_info(tgsi_inst->Texture.Texture,
+-                    &instr->sampler_dim, &instr->is_shadow, &instr->is_array);
++   get_texture_info(target, &instr->sampler_dim, &instr->is_shadow, &instr->is_array);
+ 
+    instr->coord_components =
+       glsl_get_sampler_dim_coordinate_components(instr->sampler_dim);
+@@ -1188,13 +1225,10 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+    if (instr->is_array)
+       instr->coord_components++;
+ 
+-   assert(tgsi_inst->Src[samp].Register.File == TGSI_FILE_SAMPLER);
+-
+-   /* TODO if we supported any opc's which take an explicit SVIEW
+-    * src, we would use that here instead.  But for the "legacy"
+-    * texture opc's the SVIEW index is same as SAMP index:
+-    */
+-   sview = tgsi_inst->Src[samp].Register.Index;
++   if (!separate) {
++      assert(tgsi_inst->Src[samp].Register.File == TGSI_FILE_SAMPLER);
++      sview = tgsi_inst->Src[samp].Register.Index;
++   }
+ 
+    nir_alu_type sampler_type =
+       sview < c->num_samp_types ? c->samp_types[sview] : nir_type_float32;
+@@ -1205,23 +1239,30 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+       instr->dest_type = sampler_type;
+    }
+ 
+-   nir_variable *var =
+-      get_sampler_var(c, sview, instr->sampler_dim,
+-                      instr->is_shadow,
+-                      instr->is_array,
+-                      base_type_for_alu_type(sampler_type),
+-                      op);
+-
+-   nir_deref_instr *deref = nir_build_deref_var(b, var);
+-
+    unsigned src_number = 0;
+-
+-   instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+-                                                &deref->def);
+-   src_number++;
+-   instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref,
+-                                                &deref->def);
+-   src_number++;
++   if (separate) {
++      instr->texture_index = sview;
++      c->num_samplers = MAX2(c->num_samplers, sview + 1);
++      BITSET_SET(b->shader->info.textures_used, sview);
++      if (nir_tex_instr_need_sampler(instr)) {
++         const struct tgsi_src_register *reg = &tgsi_inst->Src[samp].Register;
++         assert(reg->File == TGSI_FILE_SAMPLER && !reg->Indirect);
++         assert((unsigned)reg->Index < PIPE_MAX_SAMPLERS);
++         instr->sampler_index = reg->Index;
++         BITSET_SET(b->shader->info.samplers_used, instr->sampler_index);
++      } else {
++         BITSET_SET(b->shader->info.textures_used_by_txf, sview);
++      }
++   } else {
++      nir_variable *var = get_sampler_var(c, sview, instr->sampler_dim,
++                                          instr->is_shadow, instr->is_array,
++                                          base_type_for_alu_type(sampler_type), op);
++      nir_deref_instr *deref = nir_build_deref_var(b, var);
++      instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
++                                                     &deref->def);
++      instr->src[src_number++] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref,
++                                                     &deref->def);
++   }
+ 
+    instr->src[src_number] =
+       nir_tex_src_for_ssa(nir_tex_src_coord,
+@@ -1258,7 +1299,8 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+       src_number++;
+    }
+ 
+-   if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXF) {
++   if (opcode == TGSI_OPCODE_TXF ||
++       (opcode == TGSI_OPCODE_SAMPLE_I && target != TGSI_TEXTURE_BUFFER)) {
+       if (op == nir_texop_txf_ms) {
+          instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_ms_index,
+                                                       ttn_channel(b, src[0], W));
+@@ -1335,7 +1377,14 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+    nir_def_init(&instr->instr, &instr->def,
+                 nir_tex_instr_dest_size(instr), 32);
+    nir_builder_instr_insert(b, &instr->instr);
+-   return nir_pad_vector_imm_int(b, &instr->def, 0, 4);
++   nir_def *value = nir_pad_vector_imm_int(b, &instr->def, 0, 4);
++   if (separate) {
++      const struct tgsi_src_register *view = &tgsi_inst->Src[1].Register;
++      unsigned swizzle[4] = {view->SwizzleX, view->SwizzleY,
++                             view->SwizzleZ, view->SwizzleW};
++      value = nir_swizzle(b, value, swizzle, 4);
++   }
++   return value;
+ }
+ 
+ /* TGSI_OPCODE_TXQ is actually two distinct operations:
+@@ -1868,6 +1917,8 @@ ttn_emit_instruction(struct ttn_compile *c)
+       ttn_kill_if(b, src);
+       break;
+ 
++   case TGSI_OPCODE_SAMPLE:
++   case TGSI_OPCODE_SAMPLE_I:
+    case TGSI_OPCODE_TEX:
+    case TGSI_OPCODE_TXP:
+    case TGSI_OPCODE_TXL:
+@@ -1960,6 +2011,11 @@ ttn_emit_instruction(struct ttn_compile *c)
+       if (op_trans[tgsi_op] != 0 || tgsi_op == TGSI_OPCODE_MOV) {
+          dst = ttn_alu(b, op_trans[tgsi_op], dst_bitsize, src);
+       } else {
++#ifdef YUNLUO_MSVC_COMPAT_H
++         yunluo_umd_trace("TTN abort: stage=%u opcode=%u (%s)",
++                          (unsigned)b->shader->info.stage, tgsi_op,
++                          tgsi_get_opcode_name(tgsi_op));
++#endif
+          fprintf(stderr, "unknown TGSI opcode: %s\n",
+                  tgsi_get_opcode_name(tgsi_op));
+          abort();
+@@ -2594,6 +2650,11 @@ tgsi_to_nir(const void *tgsi_tokens,
+    c = ttn_compile_init(tgsi_tokens, NULL, screen);
+    s = c->build.shader;
+    ttn_finalize_nir(c, screen);
++#ifdef YUNLUO_MSVC_COMPAT_H
++   if (c->sample_count || c->fetch_count)
++      yunluo_umd_trace("TTN texture OK: stage=%u SAMPLE=%u SAMPLE_I=%u",
++                       (unsigned)s->info.stage, c->sample_count, c->fetch_count);
++#endif
+    ralloc_free(c);
+ 
+    if (NIR_DEBUG(TGSI)) {
+diff --git a/src/gallium/auxiliary/renderonly/renderonly.c b/src/gallium/auxiliary/renderonly/renderonly.c
+index 6eef804..421c671 100644
+--- a/src/gallium/auxiliary/renderonly/renderonly.c
++++ b/src/gallium/auxiliary/renderonly/renderonly.c
+@@ -146,7 +146,11 @@ renderonly_create_gpu_import_for_resource(struct pipe_resource *rsc,
+    if (!status)
+       return NULL;
+ 
++#ifdef _WIN32
++   fd = (int)(intptr_t)handle.handle;
++#else
+    fd = handle.handle;
++#endif
+ 
+    simple_mtx_lock(&ro->bo_map_lock);
+    err = drmPrimeFDToHandle(ro->kms_fd, fd, &scanout_handle);
+diff --git a/src/gallium/auxiliary/renderonly/renderonly.h b/src/gallium/auxiliary/renderonly/renderonly.h
+index de22b37..ae787e2 100644
+--- a/src/gallium/auxiliary/renderonly/renderonly.h
++++ b/src/gallium/auxiliary/renderonly/renderonly.h
+@@ -105,7 +105,11 @@ renderonly_get_handle(struct renderonly_scanout *scanout,
+       return false;
+ 
+    assert(handle->type == WINSYS_HANDLE_TYPE_KMS);
++#ifdef _WIN32
++   handle->handle = (HANDLE)(uintptr_t)scanout->handle;
++#else
+    handle->handle = scanout->handle;
++#endif
+    handle->stride = scanout->stride;
+ 
+    return true;
+diff --git a/src/gallium/drivers/panfrost/meson.build b/src/gallium/drivers/panfrost/meson.build
+index 9f32064..2a6e8bd 100644
+--- a/src/gallium/drivers/panfrost/meson.build
++++ b/src/gallium/drivers/panfrost/meson.build
+@@ -83,7 +83,7 @@ if with_perfetto
+   files_panfrost += 'panfrost_perfetto.cc'
+ endif
+ 
+-panfrost_versions = ['4', '5', '6', '7', '9', '10', '11', '12', '13', '14']
++panfrost_versions = ['9']
+ libpanfrost_versions = []
+ 
+ foreach ver : panfrost_versions
+diff --git a/src/gallium/drivers/panfrost/pan_blend_cso.h b/src/gallium/drivers/panfrost/pan_blend_cso.h
+index 1281cc9..359b23d 100644
+--- a/src/gallium/drivers/panfrost/pan_blend_cso.h
++++ b/src/gallium/drivers/panfrost/pan_blend_cso.h
+@@ -8,6 +8,7 @@
+ 
+ #include "util/hash_table.h"
+ #include "nir.h"
++#include <pthread.h>
+ #include "pipe/p_state.h"
+ #include "pan_blend.h"
+ #include "pan_pool.h"
+diff --git a/src/gallium/drivers/panfrost/pan_blitter.c b/src/gallium/drivers/panfrost/pan_blitter.c
+index d74b8f2..76c1063 100644
+--- a/src/gallium/drivers/panfrost/pan_blitter.c
++++ b/src/gallium/drivers/panfrost/pan_blitter.c
+@@ -6,10 +6,18 @@
+  */
+ 
+ #include "util/format/u_format.h"
++#include "util/u_framebuffer.h"
+ #include "util/u_gen_mipmap.h"
+ #include "util/u_surface.h"
++#ifdef _WIN32
++#include "drm-uapi/drm_fourcc.h"
++#endif
+ #include "pan_blitter.h"
+ #include "pan_context.h"
++#ifdef PANFROST_EXP_GL46
++#include "pan_exp_gl46.h"
++#endif
++#include "pan_public.h"
+ #include "pan_resource.h"
+ #include "pan_trace.h"
+ #include "pan_util.h"
+@@ -76,7 +84,7 @@ panfrost_blitter_draw_rectangle(struct blitter_context *blitter,
+     * handling (see panfrost_batch_update_access).
+     */
+    if (pctx->has_blit_loop)
+-      panfrost_get_fresh_render_batch(pctx, "Blit feedback loop flush");
++      panfrost_get_fresh_batch_for_fbo(pctx, "Blit feedback loop flush");
+ 
+    if (scr->dev.arch <= 8 || depth != 0.0f || num_instances > 1)
+       goto fallback;
+@@ -98,10 +106,12 @@ panfrost_blitter_draw_rectangle(struct blitter_context *blitter,
+    };
+    ctx->set_viewport_states(ctx, 0, 1, &viewport_state);
+ 
+-   /* Map texture coordinates to the fullscreen framebuffer. */
+-   struct blitter_attrib fs_attrib;
+-   if (type == UTIL_BLITTER_ATTRIB_TEXCOORD_XY ||
+-       type == UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW) {
++   /* Map texture coordinates to the fullscreen framebuffer.
++    * NOTE: util_blitter_clear_render_target passes attrib == NULL with
++    * UTIL_BLITTER_ATTRIB_NONE, so NEVER dereference attrib unconditionally! */
++   struct blitter_attrib fs_attrib = {0};
++   if ((type == UTIL_BLITTER_ATTRIB_TEXCOORD_XY ||
++        type == UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW) && attrib) {
+       float dfdx = (attrib->texcoord.x2 - attrib->texcoord.x1) / (x2 - x1);
+       float dfdy = (attrib->texcoord.y2 - attrib->texcoord.y1) / (y2 - y1);
+       float w = pctx->pipe_framebuffer.width;
+@@ -111,7 +121,9 @@ panfrost_blitter_draw_rectangle(struct blitter_context *blitter,
+       fs_attrib.texcoord.y1 -= dfdy * y1;
+       fs_attrib.texcoord.x2 += dfdx * (w - x2);
+       fs_attrib.texcoord.y2 += dfdy * (h - y2);
+-   };
++   } else if (attrib) {
++      fs_attrib = *attrib;
++   }
+ 
+    scr->vtbl.draw_fullscreen(pan_context(ctx), get_vs(blitter), type,
+                              &fs_attrib);
+@@ -147,6 +159,14 @@ panfrost_blitter_save(struct panfrost_context *ctx,
+    util_blitter_save_vertex_elements(blitter, ctx->vertex);
+    util_blitter_save_vertex_shader(blitter,
+                                    ctx->uncompiled[MESA_SHADER_VERTEX]);
++#ifdef PANFROST_EXP_GL46
++   {
++      struct pan_exp_gl46_ctx *ext = pan_exp_gl46_get_ctx(&ctx->base);
++      util_blitter_save_geometry_shader(blitter, ext ? ext->bound_gs : NULL);
++      util_blitter_save_tessctrl_shader(blitter, ext ? ext->bound_tcs : NULL);
++      util_blitter_save_tesseval_shader(blitter, ext ? ext->bound_tes : NULL);
++   }
++#endif
+    util_blitter_save_rasterizer(blitter, ctx->rasterizer);
+    util_blitter_save_viewport(blitter, &ctx->pipe_viewport);
+    util_blitter_save_so_targets(blitter, 0, NULL, 0);
+@@ -185,9 +205,10 @@ panfrost_blitter_save(struct panfrost_context *ctx,
+    }
+ }
+ 
+-void
+-panfrost_blitter_blit_legalized(struct pipe_context *pipe,
+-                                const struct pipe_blit_info *info)
++static void
++panfrost_blitter_blit_legalized_rotated(struct pipe_context *pipe,
++                                        const struct pipe_blit_info *info,
++                                        unsigned quarter_turns)
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_BLIT);
+ 
+@@ -201,10 +222,20 @@ panfrost_blitter_blit_legalized(struct pipe_context *pipe,
+ 
+    panfrost_blitter_save(ctx, states);
+    ctx->has_blit_loop = info->src.resource == info->dst.resource;
+-   util_blitter_blit(ctx->blitter, info, NULL);
++   if (quarter_turns == 0)
++      util_blitter_blit(ctx->blitter, info, NULL);
++   else
++      util_blitter_blit(ctx->blitter, info, NULL); /* TODO: rotated texcoords if panel needs SW rotation */
+    ctx->has_blit_loop = false;
+ }
+ 
++void
++panfrost_blitter_blit_legalized(struct pipe_context *pipe,
++                                const struct pipe_blit_info *info)
++{
++   panfrost_blitter_blit_legalized_rotated(pipe, info, 0);
++}
++
+ void
+ panfrost_blitter_blit(struct pipe_context *pipe,
+                       const struct pipe_blit_info *info)
+@@ -231,6 +262,29 @@ panfrost_blitter_blit(struct pipe_context *pipe,
+    panfrost_blitter_blit_legalized(pipe, info);
+ }
+ 
++#ifdef _WIN32
++bool
++panfrost_blitter_blit_rotated(struct pipe_context *pipe,
++                              const struct pipe_blit_info *info, unsigned quarter_turns)
++{
++   if (pipe->blit != panfrost_blitter_blit || !quarter_turns || quarter_turns > 3 ||
++       info->src.resource->target != PIPE_TEXTURE_2D ||
++       info->dst.resource->target != PIPE_TEXTURE_2D)
++      return false;
++
++   struct panfrost_context *ctx = pan_context(pipe);
++   if (!util_blitter_is_blit_supported(ctx->blitter, info))
++      return false;
++
++   pan_resource_modifier_legalize(ctx, pan_resource(info->src.resource),
++                                  info->src.format, false, false);
++   pan_resource_modifier_legalize(ctx, pan_resource(info->dst.resource),
++                                  info->dst.format, true, false);
++   panfrost_blitter_blit_legalized_rotated(pipe, info, quarter_turns);
++   return true;
++}
++#endif
++
+ /* Setup HW tile buffer clears if the batch for the current FBO doesn't have
+  * any draw calls queued. Must be called after render condition check (which
+  * can submit the batch).
+@@ -241,7 +295,7 @@ panfrost_blitter_try_batch_clear(struct panfrost_context *ctx,
+                                  const union pipe_color_union *color,
+                                  double depth, unsigned stencil)
+ {
+-   struct panfrost_batch *batch = panfrost_get_render_batch(ctx);
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+ 
+    if (batch && !batch->draw_count) {
+       panfrost_batch_clear(batch, buffers, color, depth, stencil);
+@@ -268,6 +322,39 @@ panfrost_blitter_clear(struct pipe_context *pipe, unsigned buffers,
+    if (!panfrost_render_condition_check(ctx))
+       return;
+ 
++   /* Honor scissor_state strictly: HW tile clears and util_blitter_clear wipe
++    * the entire framebuffer, so any strict sub-rectangle clear must route
++    * through bounded clear_render_target / clear_depth_stencil quads. */
++   if (scissor_state) {
++      unsigned fb_w = ctx->pipe_framebuffer.width;
++      unsigned fb_h = ctx->pipe_framebuffer.height;
++      unsigned x0 = MIN2(scissor_state->minx, fb_w);
++      unsigned y0 = MIN2(scissor_state->miny, fb_h);
++      unsigned x1 = MIN2(scissor_state->maxx, fb_w);
++      unsigned y1 = MIN2(scissor_state->maxy, fb_h);
++      if (x1 <= x0 || y1 <= y0)
++         return;
++      if (x0 > 0 || y0 > 0 || x1 < fb_w || y1 < fb_h) {
++         unsigned rw = x1 - x0;
++         unsigned rh = y1 - y0;
++         for (unsigned i = 0; i < ctx->pipe_framebuffer.nr_cbufs; ++i) {
++            if ((buffers & (PIPE_CLEAR_COLOR0 << i)) &&
++                ctx->pipe_framebuffer.cbufs[i].texture) {
++               panfrost_blitter_clear_render_target(
++                  pipe, &ctx->pipe_framebuffer.cbufs[i], color,
++                  x0, y0, rw, rh, false);
++            }
++         }
++         unsigned ds_bufs = buffers & PIPE_CLEAR_DEPTHSTENCIL;
++         if (ds_bufs && ctx->pipe_framebuffer.zsbuf.texture) {
++            panfrost_blitter_clear_depth_stencil(
++               pipe, &ctx->pipe_framebuffer.zsbuf, ds_bufs, depth, stencil,
++               x0, y0, rw, rh, false);
++         }
++         return;
++      }
++   }
++
+    if (panfrost_blitter_try_batch_clear(ctx, buffers, color, depth, stencil))
+       return;
+ 
+@@ -299,6 +386,32 @@ panfrost_blitter_clear_depth_stencil(struct pipe_context *pipe,
+    if (render_condition_enabled && !panfrost_render_condition_check(ctx))
+       return;
+ 
++   unsigned ds_flags = clear_flags & PIPE_CLEAR_DEPTHSTENCIL;
++   if (ds_flags && dst && dst->texture &&
++       dstx == 0 && dsty == 0 &&
++       width == pipe_surface_width(dst) && height == pipe_surface_height(dst)) {
++      static const union pipe_color_union zero_color = {0};
++      struct pipe_framebuffer_state saved_fb = {0};
++      struct pipe_framebuffer_state tmp_fb = {0};
++
++      util_copy_framebuffer_state(&saved_fb, &ctx->pipe_framebuffer);
++      tmp_fb.width = width;
++      tmp_fb.height = height;
++      tmp_fb.zsbuf = *dst;
++      tmp_fb.zsbuf.texture = NULL;
++      pipe_resource_reference(&tmp_fb.zsbuf.texture, dst->texture);
++
++      pipe->set_framebuffer_state(pipe, &tmp_fb);
++      bool cleared = panfrost_blitter_try_batch_clear(ctx, ds_flags,
++                                                      &zero_color, depth,
++                                                      stencil);
++      pipe->set_framebuffer_state(pipe, &saved_fb);
++      util_unreference_framebuffer_state(&tmp_fb);
++      util_unreference_framebuffer_state(&saved_fb);
++      if (cleared)
++         return;
++   }
++
+    pan_resource_modifier_legalize(ctx, pan_resource(dst->texture),
+                                   dst->format, true, false);
+    panfrost_blitter_save(ctx, states);
+@@ -324,6 +437,30 @@ panfrost_blitter_clear_render_target(struct pipe_context *pipe,
+    if (render_condition_enabled && !panfrost_render_condition_check(ctx))
+       return;
+ 
++   if (dst && dst->texture &&
++       dstx == 0 && dsty == 0 &&
++       width == pipe_surface_width(dst) && height == pipe_surface_height(dst)) {
++      struct pipe_framebuffer_state saved_fb = {0};
++      struct pipe_framebuffer_state tmp_fb = {0};
++
++      util_copy_framebuffer_state(&saved_fb, &ctx->pipe_framebuffer);
++      tmp_fb.width = width;
++      tmp_fb.height = height;
++      tmp_fb.nr_cbufs = 1;
++      tmp_fb.cbufs[0] = *dst;
++      tmp_fb.cbufs[0].texture = NULL;
++      pipe_resource_reference(&tmp_fb.cbufs[0].texture, dst->texture);
++
++      pipe->set_framebuffer_state(pipe, &tmp_fb);
++      bool cleared = panfrost_blitter_try_batch_clear(ctx, PIPE_CLEAR_COLOR0,
++                                                      color, 0.0, 0);
++      pipe->set_framebuffer_state(pipe, &saved_fb);
++      util_unreference_framebuffer_state(&tmp_fb);
++      util_unreference_framebuffer_state(&saved_fb);
++      if (cleared)
++         return;
++   }
++
+    pan_resource_modifier_legalize(ctx, pan_resource(dst->texture),
+                                   dst->format, true, false);
+    panfrost_blitter_save(ctx, states);
+@@ -401,6 +538,57 @@ panfrost_blitter_generate_mipmap(struct pipe_context *pipe,
+                           first_layer, last_layer, PIPE_TEX_FILTER_LINEAR);
+ }
+ 
++#ifdef _WIN32
++static bool
++panfrost_copy_shared_bgra_to_staging(struct pipe_context *pipe,
++                                    struct pipe_resource *dst,
++                                    struct pipe_resource *src,
++                                    const struct pipe_box *box)
++{
++   struct panfrost_screen *screen = pan_screen(pipe->screen);
++   struct panfrost_resource *pdst = pan_resource(dst);
++   struct panfrost_resource *psrc = pan_resource(src);
++
++   if (!screen->vtbl.compute_copy_buffer || dst->usage != PIPE_USAGE_STAGING ||
++       !(src->bind & PIPE_BIND_SHARED) ||
++       src->target != PIPE_TEXTURE_2D || dst->target != PIPE_TEXTURE_2D ||
++       src->format != PIPE_FORMAT_B8G8R8A8_UNORM || dst->format != src->format ||
++       src->last_level || dst->last_level ||
++       src->array_size != 1 || dst->array_size != 1 ||
++       src->nr_samples != 1 || dst->nr_samples != 1 ||
++       psrc->modifier != DRM_FORMAT_MOD_LINEAR || pdst->modifier != DRM_FORMAT_MOD_LINEAR ||
++       !psrc->bo || !pdst->bo || psrc->bo == pdst->bo ||
++       psrc->plane.base != psrc->bo->ptr.gpu || pdst->plane.base != pdst->bo->ptr.gpu ||
++       box->x || box->y || box->z || box->depth != 1 ||
++       box->width <= 0 || box->height <= 0 ||
++       src->width0 != dst->width0 || src->height0 != dst->height0 ||
++       (unsigned)box->width != src->width0 || (unsigned)box->height != src->height0)
++      return false;
++
++   const struct pan_image_slice_layout *from = &psrc->plane.layout.slices[0];
++   const struct pan_image_slice_layout *to = &pdst->plane.layout.slices[0];
++   const uint64_t stride = (uint64_t)src->width0 * 4;
++   const uint64_t bytes = stride * src->height0;
++   const uint64_t src_size = panfrost_bo_size(psrc->bo);
++   const uint64_t dst_size = panfrost_bo_size(pdst->bo);
++
++   if (bytes > UINT32_MAX || from->tiled_or_linear.row_stride_B != stride ||
++       to->tiled_or_linear.row_stride_B != stride ||
++       from->offset_B > UINT32_MAX || to->offset_B > UINT32_MAX ||
++       ((psrc->plane.base | pdst->plane.base | from->offset_B | to->offset_B) & 3) ||
++       from->offset_B > src_size || to->offset_B > dst_size ||
++       bytes > src_size - from->offset_B || bytes > dst_size - to->offset_B)
++      return false;
++
++   /* A packed linear BGRA readback needs a byte copy. Keep the operation on
++    * Mali without dispatching a vertex/fragment blit for identical pixels. */
++   screen->vtbl.compute_copy_buffer(pipe, pdst, (unsigned)to->offset_B,
++                                     psrc, (unsigned)from->offset_B, (unsigned)bytes);
++   BITSET_SET(pdst->valid.data, 0);
++   return true;
++}
++#endif
++
+ void
+ panfrost_blitter_resource_copy_region(struct pipe_context *pipe,
+                                       struct pipe_resource *dst,
+@@ -417,6 +605,12 @@ panfrost_blitter_resource_copy_region(struct pipe_context *pipe,
+       PAN_SAVE_TEXTURES | PAN_SAVE_FRAMEBUFFER | PAN_SAVE_FRAGMENT_STATE |
+       PAN_SAVE_RENDER_COND;
+ 
++#ifdef _WIN32
++   if (!dst_level && !src_level && !dst_x && !dst_y && !dst_z &&
++       panfrost_copy_shared_bgra_to_staging(pipe, dst, src, src_box))
++      return;
++#endif
++
+    /* Sufficiently large, 4-byte-aligned, contiguous buffer->buffer copies are
+     * done on the GPU via the libpan copy compute kernel. Small copies (below
+     * PAN_COMPUTE_COPY_BUFFER_MIN_SIZE) and anything not even 4-byte aligned
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 995224a..1004011 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -15,6 +15,11 @@
+ #include "pan_util.h"
+ #include "wrap.h"
+ 
++#ifdef _WIN32
++struct pan_kmod_bo *panfrost_kmod_adopt_runtime_bo(struct pan_kmod_dev *dev,
++                                                  uint64_t address, uint64_t bytes);
++#endif
++
+ #include "util/os_mman.h"
+ 
+ #include "util/u_inlines.h"
+@@ -120,11 +125,19 @@ err_alloc:
+    return NULL;
+ }
+ 
++static void panfrost_bo_munmap(struct panfrost_bo *bo);
++
+ static void
+ panfrost_bo_free(struct panfrost_bo *bo)
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
+ 
++#ifdef _WIN32
++   /* On Windows WDDM KMT, BOs stay permanently CPU-mapped while in the BO cache
++    * to avoid per-batch munmap/mmap/MADVISE roundtrips. Unmap only on real free. */
++   panfrost_bo_munmap(bo);
++#endif
++
+    struct pan_kmod_bo *kmod_bo = bo->kmod_bo;
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+@@ -204,10 +217,12 @@ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
+ 
++#ifndef _WIN32
+       if (!pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
+          panfrost_bo_free(entry);
+          continue;
+       }
++#endif
+       /* Let's go! */
+       bo = entry;
+       break;
+@@ -221,8 +236,13 @@ static void
+ panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev)
+ {
+    struct timespec time;
+-
++#ifdef _WIN32
++   int64_t ns = os_time_get_nano();
++   time.tv_sec = (time_t)(ns / 1000000000ll);
++   time.tv_nsec = (long)(ns % 1000000000ll);
++#else
+    clock_gettime(CLOCK_MONOTONIC, &time);
++#endif
+    list_for_each_entry_safe(struct panfrost_bo, entry, &dev->bo_cache.lru,
+                             lru_link) {
+       /* We want all entries that have been used more than 1 sec
+@@ -259,13 +279,26 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+    struct list_head *bucket = pan_bucket(dev, MAX2(panfrost_bo_size(bo), 4096));
+    struct timespec time;
+ 
++#ifndef _WIN32
+    pan_kmod_bo_make_evictable(bo->kmod_bo);
++#endif
+ 
+    /* Add us to the bucket */
+    list_addtail(&bo->bucket_link, bucket);
+ 
+    /* Add us to the LRU list and update the last_used field. */
+    list_addtail(&bo->lru_link, &dev->bo_cache.lru);
++#ifdef _WIN32
++   static uint32_t evict_tick = 0;
++   static time_t cached_sec = 0;
++   if ((evict_tick++ & 31u) == 0u || cached_sec == 0) {
++      cached_sec = (time_t)(os_time_get_nano() / 1000000000ll);
++      bo->last_used = cached_sec;
++      panfrost_bo_cache_evict_stale_bos(dev);
++   } else {
++      bo->last_used = cached_sec;
++   }
++#else
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    bo->last_used = time.tv_sec;
+ 
+@@ -273,9 +306,12 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+     * lock.
+     */
+    panfrost_bo_cache_evict_stale_bos(dev);
++#endif
+ 
+    /* Update the label to help debug BO cache memory usage issues */
++#ifndef _WIN32
+    panfrost_bo_set_label(bo, "Unused (BO cache)");
++#endif
+ 
+    /* Must be last */
+    pthread_mutex_unlock(&dev->bo_cache.lock);
+@@ -304,6 +340,31 @@ panfrost_bo_cache_evict_all(struct panfrost_device *dev)
+    pthread_mutex_unlock(&dev->bo_cache.lock);
+ }
+ 
++#ifdef _WIN32
++extern void __cdecl mali_drm_mark_bo_cpu_dirty(int fd, uint32_t drm_handle,
++                                             uint64_t offset, uint64_t bytes);
++#endif
++
++void
++panfrost_bo_mark_cpu_dirty_range(struct panfrost_bo *bo, uint64_t offset, uint64_t bytes)
++{
++#ifdef _WIN32
++   if (bo && bo->dev && bo->kmod_bo && bo->kmod_bo->handle)
++      mali_drm_mark_bo_cpu_dirty(panfrost_device_fd(bo->dev),
++                                bo->kmod_bo->handle, offset, bytes);
++#else
++   (void)bo;
++   (void)offset;
++   (void)bytes;
++#endif
++}
++
++void
++panfrost_bo_mark_cpu_dirty(struct panfrost_bo *bo)
++{
++   panfrost_bo_mark_cpu_dirty_range(bo, 0, 0);
++}
++
+ int
+ panfrost_bo_mmap(struct panfrost_bo *bo)
+ {
+@@ -330,7 +391,8 @@ panfrost_bo_munmap(struct panfrost_bo *bo)
+    if (!bo->ptr.cpu)
+       return;
+ 
+-   if (os_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
++   if (os_munmap((void *)(uintptr_t)bo->ptr.cpu,
++                 panfrost_bo_size(bo))) {
+       mesa_loge("munmap failed: %s", strerror(errno));
+       abort();
+    }
+@@ -394,6 +456,8 @@ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
+          return NULL;
+       }
+    }
++   if (bo->ptr.cpu)
++      panfrost_bo_mark_cpu_dirty(bo);
+ 
+    p_atomic_set(&bo->refcnt, 1);
+ 
+@@ -445,7 +509,9 @@ panfrost_bo_unreference(struct panfrost_bo *bo)
+     */
+    if (bo->dev && p_atomic_read(&bo->refcnt) == 0) {
+       /* When the reference count goes to zero, we need to cleanup */
++#ifndef _WIN32
+       panfrost_bo_munmap(bo);
++#endif
+ 
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,
+@@ -533,6 +599,43 @@ panfrost_bo_import(struct panfrost_device *dev, int fd)
+    return bo;
+ }
+ 
++#ifdef _WIN32
++struct panfrost_bo *
++panfrost_bo_adopt_runtime(struct panfrost_device *dev, uint64_t address,
++                          uint64_t bytes)
++{
++   pthread_mutex_lock(&dev->bo_map_lock);
++   struct pan_kmod_bo *mem =
++      panfrost_kmod_adopt_runtime_bo(dev->kmod.dev, address, bytes);
++   if (!mem) {
++      pthread_mutex_unlock(&dev->bo_map_lock);
++      return NULL;
++   }
++
++   struct pan_kmod_vm_op map = {
++      .type = PAN_KMOD_VM_OP_TYPE_MAP,
++      .va = {.start = PAN_KMOD_VM_MAP_AUTO_VA, .size = mem->size},
++      .map = {.bo = mem},
++   };
++   struct panfrost_bo *bo = pan_lookup_bo(dev, pan_kmod_bo_handle(mem));
++   if (bo->dev || pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &map, 1)) {
++      pan_kmod_bo_put(mem);
++      pthread_mutex_unlock(&dev->bo_map_lock);
++      return NULL;
++   }
++
++   bo->dev = dev;
++   bo->kmod_bo = mem;
++   bo->ptr.gpu = map.va.start;
++   bo->flags = PAN_BO_SHARED | PAN_BO_INVISIBLE;
++   bo->label = "shared Windows BGRA";
++   simple_mtx_init(&bo->lock, mtx_plain);
++   p_atomic_set(&bo->refcnt, 1);
++   pthread_mutex_unlock(&dev->bo_map_lock);
++   return bo;
++}
++#endif
++
+ int
+ panfrost_bo_export(struct panfrost_bo *bo)
+ {
+diff --git a/src/gallium/drivers/panfrost/pan_bo.h b/src/gallium/drivers/panfrost/pan_bo.h
+index fedeb7c..247a4cf 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.h
++++ b/src/gallium/drivers/panfrost/pan_bo.h
+@@ -117,6 +117,12 @@ int panfrost_bo_mmap(struct panfrost_bo *bo);
+ struct panfrost_bo *panfrost_bo_import(struct panfrost_device *dev, int fd);
+ int panfrost_bo_export(struct panfrost_bo *bo);
+ void panfrost_bo_cache_evict_all(struct panfrost_device *dev);
++void panfrost_bo_mark_cpu_dirty_range(struct panfrost_bo *bo, uint64_t offset, uint64_t bytes);
++void panfrost_bo_mark_cpu_dirty(struct panfrost_bo *bo);
++#ifdef _WIN32
++struct panfrost_bo *panfrost_bo_adopt_runtime(struct panfrost_device *dev,
++                                              uint64_t address, uint64_t bytes);
++#endif
+ 
+ const char *panfrost_bo_replace_label(struct panfrost_bo *bo, const char *label,
+                                       bool set_kernel_label);
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 926aa09..2af89dc 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -37,6 +37,7 @@
+ #include "pan_jm.h"
+ #include "pan_job.h"
+ #include "pan_pool.h"
++#include "pan_precomp.h"
+ #include "libpan_copy.h"
+ #include "pan_resource.h"
+ #include "pan_samples.h"
+@@ -48,10 +49,6 @@
+ #include "panfrost_tracepoints.h"
+ #include "panfrost_perfetto.h"
+ 
+-#if PAN_ARCH >= 6
+-#include "pan_precomp.h"
+-#endif
+-
+ /* JOBX() is used to select the job backend helpers to call from generic
+  * functions. */
+ #if PAN_ARCH <= 9
+@@ -974,12 +971,37 @@ panfrost_emit_vertex_buffers(struct panfrost_batch *batch)
+    return T.gpu;
+ }
+ 
++static void
++panfrost_pack_attribute_offset(struct panfrost_device *dev,
++                               const struct pipe_vertex_element el,
++                               uint32_t extra_offset,
++                               struct mali_attribute_packed *out);
++
+ static uint64_t
+ panfrost_emit_vertex_data(struct panfrost_batch *batch)
+ {
+    struct panfrost_context *ctx = batch->ctx;
+    struct panfrost_vertex_state *vtx = ctx->vertex;
+ 
++   if (unlikely(ctx->base_instance != 0) && vtx->num_elements > 0) {
++      struct panfrost_device *dev = pan_device(ctx->base.screen);
++      struct pan_ptr T =
++         pan_pool_alloc_desc_array(&batch->pool.base, vtx->num_elements, ATTRIBUTE);
++      if (!T.cpu)
++         return 0;
++
++      struct mali_attribute_packed *out = T.cpu;
++      memcpy(out, vtx->attributes, vtx->num_elements * pan_size(ATTRIBUTE));
++      for (unsigned i = 0; i < vtx->num_elements; ++i) {
++         const struct pipe_vertex_element el = vtx->pipe[i];
++         if (el.instance_divisor > 0) {
++            uint32_t inst_off = (ctx->base_instance / el.instance_divisor) * el.src_stride;
++            panfrost_pack_attribute_offset(dev, el, inst_off, &out[i]);
++         }
++      }
++      return T.gpu;
++   }
++
+    return pan_pool_upload_aligned(&batch->pool.base, vtx->attributes,
+                                   vtx->num_elements * pan_size(ATTRIBUTE),
+                                   pan_alignment(ATTRIBUTE));
+@@ -1505,6 +1527,13 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+    struct panfrost_constant_buffer *buf = &ctx->constant_buffer[stage];
+    struct panfrost_compiled_shader *ss = ctx->prog[stage];
+ 
++   if (buffer_count)
++      *buffer_count = 0;
++   if (push_constants)
++      *push_constants = 0;
++   if (pushed_words)
++      *pushed_words = 0;
++
+    if (!ss)
+       return 0;
+ 
+@@ -1592,8 +1621,12 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+    struct pan_ptr push_transfer =
+       pan_pool_alloc_aligned(&batch->pool.base, fau->count * 4, 16);
+ 
+-   if (!push_transfer.cpu)
++   if (!push_transfer.cpu) {
++      *buffer_count = 0;
++      *push_constants = 0;
++      *pushed_words = 0;
+       return 0;
++   }
+ 
+    uint32_t *push_cpu = (uint32_t *)push_transfer.cpu;
+    *push_constants = push_transfer.gpu;
+@@ -1642,8 +1675,12 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+          mapped_ubo = cb->user_buffer + cb->buffer_offset;
+       }
+ 
+-      if (!mapped_ubo)
++      if (!mapped_ubo) {
++         *buffer_count = 0;
++         *push_constants = 0;
++         *pushed_words = 0;
+          return 0;
++      }
+ 
+       /* TODO: Is there any benefit to combining ranges */
+       memcpy(push_cpu + i, (uint8_t *)mapped_ubo + src.offset, 4);
+@@ -2878,6 +2915,8 @@ panfrost_bi_emit_varying_descriptor(struct panfrost_batch *batch,
+ 
+       panfrost_bi_emit_varying_descs(pool, vs, fs, point_coord_mask, linkage);
+    }
++   if (prelink && vs->linkage.bo)
++      panfrost_batch_add_bo(batch, vs->linkage.bo);
+ 
+    unsigned present = linkage->present, stride = linkage->stride;
+    unsigned count = util_bitcount(present);
+@@ -3193,7 +3232,8 @@ panfrost_update_shader_state(struct panfrost_batch *batch,
+    }
+ 
+ #if PAN_ARCH >= 9
+-   if ((dirty & PAN_DIRTY_STAGE_SHADER) && frag)
++   if (frag && ((dirty & PAN_DIRTY_STAGE_SHADER) ||
++                (ctx->dirty_shader[MESA_SHADER_VERTEX] & PAN_DIRTY_STAGE_SHADER)))
+       batch->attribs[st] = panfrost_val_emit_varying_descriptors(batch);
+ 
+    if (dirty & PAN_DIRTY_STAGE_IMAGE) {
+@@ -3260,7 +3300,8 @@ panfrost_update_state_3d(struct panfrost_batch *batch)
+        (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & PAN_DIRTY_STAGE_SHADER))
+       batch->depth_stencil = panfrost_emit_depth_stencil(batch);
+ 
+-   if (dirty & PAN_DIRTY_BLEND)
++   if ((dirty & PAN_DIRTY_BLEND) ||
++       (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & PAN_DIRTY_STAGE_SHADER))
+       batch->blend = panfrost_emit_blend_valhall(batch);
+ 
+    if (dirty & PAN_DIRTY_VERTEX) {
+@@ -3440,6 +3481,8 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
+       draw->count + (info->index_size ? abs(draw->index_bias) : 0);
+    ctx->instance_count = info->instance_count;
+    ctx->base_vertex = info->index_size ? draw->index_bias : 0;
++   if (ctx->base_instance != info->start_instance)
++      ctx->dirty |= PAN_DIRTY_VERTEX;
+    ctx->base_instance = info->start_instance;
+    ctx->drawid = drawid_offset;
+ 
+@@ -3521,7 +3564,7 @@ prepare_draw(struct pipe_context *pipe, enum mesa_prim prim)
+    struct panfrost_device *dev = pan_device(pipe->screen);
+ 
+    /* Do some common setup */
+-   struct panfrost_batch *batch = panfrost_get_render_batch(ctx);
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+    if (!batch)
+       return NULL;
+ 
+@@ -3532,7 +3575,7 @@ prepare_draw(struct pipe_context *pipe, enum mesa_prim prim)
+     * (arbitrary) to avoid the risk of timeouts. This might not be a good
+     * idea. */
+    if (unlikely(batch->draw_count > 10000)) {
+-      batch = panfrost_get_fresh_render_batch(ctx, "Too many draws");
++      batch = panfrost_get_fresh_batch_for_fbo(ctx, "Too many draws");
+       if (!batch)
+          return NULL;
+    }
+@@ -3540,7 +3583,7 @@ prepare_draw(struct pipe_context *pipe, enum mesa_prim prim)
+    enum mesa_prim reduced_prim = u_reduced_prim(prim);
+ 
+    if (unlikely(!panfrost_compatible_batch_state(batch, reduced_prim))) {
+-      batch = panfrost_get_fresh_render_batch(ctx, "State change");
++      batch = panfrost_get_fresh_batch_for_fbo(ctx, "State change");
+       if (!batch)
+          return NULL;
+ 
+@@ -3834,12 +3877,7 @@ panfrost_launch_grid(struct pipe_context *pipe,
+     * test: KHR-GLES31.core.compute_shader.pipeline-post-xfb */
+    panfrost_flush_all_batches(ctx, "Launch grid pre-barrier");
+ 
+-   struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+-   if (!batch) {
+-      mesa_loge("panfrost_launch_grid failed");
+-      return;
+-   }
+-
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+    panfrost_launch_grid_on_batch(pipe, batch, info);
+ 
+    panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
+@@ -3980,11 +4018,7 @@ panfrost_compute_copy_buffer(struct pipe_context *pctx,
+     * before and after so the copy is ordered against other batches. */
+    panfrost_flush_all_batches(ctx, "Compute buffer copy pre-barrier");
+ 
+-   struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+-   if (!batch) {
+-      mesa_loge("panfrost_compute_copy_buffer failed");
+-      return;
+-   }
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+ 
+    panfrost_batch_read_rsrc(batch, src);
+    panfrost_batch_write_rsrc(batch, dst);
+@@ -4104,12 +4138,7 @@ panfrost_mtk_detile_compute(struct panfrost_context *ctx, struct pipe_blit_info
+ 
+    panfrost_flush_all_batches(ctx, "mtk_detile pre-barrier");
+ 
+-   struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+-   if (!batch) {
+-      mesa_loge("panfrost_mtk_detile_compute failed");
+-      goto out_restore_res;
+-   }
+-
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+    pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 4, 0, image);
+ 
+    /* launch the compute shader */
+@@ -4146,7 +4175,6 @@ panfrost_mtk_detile_compute(struct panfrost_context *ctx, struct pipe_blit_info
+    pipe->bind_compute_state(pipe, saved_cso);
+    pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, 0, &saved_const);
+ 
+-out_restore_res:
+    panfrost_resource_restore_format(pan_resource(y_src), &y_src_save);
+    panfrost_resource_restore_format(pan_resource(uv_src), &uv_src_save);
+    panfrost_resource_restore_format(pan_resource(y_dst), &y_dst_save);
+@@ -4188,9 +4216,10 @@ panfrost_create_rasterizer_state(struct pipe_context *pctx,
+  * descriptor. This function is called at CSO create time.
+  */
+ static void
+-panfrost_pack_attribute(struct panfrost_device *dev,
+-                        const struct pipe_vertex_element el,
+-                        struct mali_attribute_packed *out)
++panfrost_pack_attribute_offset(struct panfrost_device *dev,
++                               const struct pipe_vertex_element el,
++                               uint32_t extra_offset,
++                               struct mali_attribute_packed *out)
+ {
+    pan_pack(out, ATTRIBUTE, cfg) {
+       cfg.table = PAN_TABLE_ATTRIBUTE_BUFFER;
+@@ -4198,7 +4227,7 @@ panfrost_pack_attribute(struct panfrost_device *dev,
+                          ? MALI_ATTRIBUTE_FREQUENCY_INSTANCE
+                          : MALI_ATTRIBUTE_FREQUENCY_VERTEX;
+       cfg.format = GENX(pan_format_from_pipe_format)(el.src_format)->hw;
+-      cfg.offset = el.src_offset;
++      cfg.offset = el.src_offset + extra_offset;
+       cfg.buffer_index = el.vertex_buffer_index;
+       cfg.stride = el.src_stride;
+ 
+@@ -4222,6 +4251,14 @@ panfrost_pack_attribute(struct panfrost_device *dev,
+       }
+    }
+ }
++
++static void
++panfrost_pack_attribute(struct panfrost_device *dev,
++                        const struct pipe_vertex_element el,
++                        struct mali_attribute_packed *out)
++{
++   panfrost_pack_attribute_offset(dev, el, 0, out);
++}
+ #endif
+ 
+ static void *
+@@ -4667,10 +4704,8 @@ screen_destroy(struct pipe_screen *pscreen)
+    struct panfrost_device *dev = pan_device(pscreen);
+    GENX(pan_fb_preload_cache_cleanup)(&dev->fb_preload_cache);
+    pan_blend_shader_cache_cleanup(&dev->blend_shaders);
+-#if PAN_ARCH >= 6
+    if (dev->precomp_cache)
+       GENX(panfrost_precomp_cache_cleanup)(dev->precomp_cache);
+-#endif
+ }
+ 
+ static void
+@@ -4690,7 +4725,6 @@ static void
+ context_populate_vtbl(struct pipe_context *pipe)
+ {
+    pipe->draw_vbo = panfrost_draw_vbo;
+-   pipe->draw_vbo_buffers = util_draw_vbo_buffers;
+    pipe->launch_grid = panfrost_launch_grid;
+ 
+    pipe->create_vertex_elements_state = panfrost_create_vertex_elements_state;
+@@ -4758,10 +4792,12 @@ batch_get_polygon_list(struct panfrost_batch *batch)
+ 
+          /* Magic for Mali T720 */
+          polygon_list_body[0] = 0xa0000000;
++         panfrost_bo_mark_cpu_dirty(batch->polygon_list_bo);
+       } else if (init_polygon_list) {
+          assert(batch->polygon_list_bo->ptr.cpu);
+          uint32_t *header = batch->polygon_list_bo->ptr.cpu;
+          memset(header, 0, size);
++         panfrost_bo_mark_cpu_dirty(batch->polygon_list_bo);
+       }
+ 
+       batch->tiler_ctx.midgard.disable = !has_draws;
+@@ -4793,7 +4829,8 @@ submit_batch(struct panfrost_batch *batch, struct pan_fb_info *fb)
+    JOBX(preload_fb)(batch, fb);
+    init_polygon_list(batch);
+ 
+-   /* Now that all jobs are in, we can finally prepare the batch. */
++   /* Now that all draws are in, we can finally prepare the
++    * FBD for the batch (if there is one). */
+ 
+    emit_tls(batch);
+ 
+@@ -4926,14 +4963,17 @@ GENX(panfrost_cmdstream_screen_init)(struct panfrost_screen *screen)
+    screen->vtbl.get_conv_desc = get_conv_desc;
+    screen->vtbl.draw_fullscreen = panfrost_draw_fullscreen;
+ 
++   extern void __cdecl yunluo_umd_trace(const char *fmt, ...);
++   yunluo_umd_trace("cmdstream_init_v%u: before blend_cache", PAN_ARCH);
+    pan_blend_shader_cache_init(&dev->blend_shaders, dev->model,
+                                &screen->mempools.bin.base);
++   yunluo_umd_trace("cmdstream_init_v%u: before fb_preload_cache", PAN_ARCH);
+ 
+    GENX(pan_fb_preload_cache_init)
+    (&dev->fb_preload_cache, dev->model, &dev->blend_shaders,
+     &screen->mempools.bin.base, &screen->mempools.desc.base);
++   yunluo_umd_trace("cmdstream_init_v%u: before precomp_cache", PAN_ARCH);
+ 
+-#if PAN_ARCH >= 6
+    dev->precomp_cache = GENX(panfrost_precomp_cache_init)(screen);
+-#endif
++   yunluo_umd_trace("cmdstream_init_v%u: OK precomp=%p", PAN_ARCH, dev->precomp_cache);
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index b2eb81a..f94478f 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -11,12 +11,16 @@
+ 
+ #include "pan_bo.h"
+ #include "pan_context.h"
++#ifdef PANFROST_EXP_GL46
++#include "pan_exp_gl46.h"
++#endif
+ #include "pan_minmax_cache.h"
+ 
+ #include "util/format/u_format.h"
+ #include "util/half_float.h"
+ #include "util/libsync.h"
+ #include "util/macros.h"
++#include "util/u_dual_blend.h"
+ #include "util/u_debug_cb.h"
+ #include "util/u_helpers.h"
+ #include "util/u_inlines.h"
+@@ -31,7 +35,6 @@
+ 
+ #include "compiler/pan_compiler.h"
+ #include "compiler/nir/nir_serialize.h"
+-#include "kmod/pan_kmod.h"
+ #include "decode.h"
+ #include "pan_blitter.h"
+ #include "pan_device.h"
+@@ -68,9 +71,12 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
+    panfrost_flush_all_batches(ctx, "Gallium flush");
+ 
+    if (fence) {
+-      struct pipe_fence_handle *f = panfrost_fence_create(ctx);
+       pipe->screen->fence_reference(pipe->screen, fence, NULL);
+-      *fence = f;
++#ifdef _WIN32
++      /* The last successful job's fence cannot represent a failed batch. */
++      if (!ctx->jm_submit_failed)
++#endif
++         *fence = panfrost_fence_create(ctx);
+    }
+ 
+    if (dev->arch >= 10) {
+@@ -86,11 +92,6 @@ static void
+ panfrost_texture_barrier(struct pipe_context *pipe, unsigned flags)
+ {
+    struct panfrost_context *ctx = pan_context(pipe);
+-
+-   /* Framebuffer fetch is coherent, so barriers are a no-op. */
+-   if (flags == PIPE_TEXTURE_BARRIER_FRAMEBUFFER)
+-      return;
+-
+    panfrost_flush_all_batches(ctx, "Texture barrier");
+ }
+ 
+@@ -112,8 +113,18 @@ static void
+ panfrost_bind_blend_state(struct pipe_context *pipe, void *cso)
+ {
+    struct panfrost_context *ctx = pan_context(pipe);
++   struct panfrost_blend_state *old_blend = ctx->blend;
++   struct panfrost_blend_state *new_blend = cso;
++   bool old_dual = old_blend && util_blend_state_is_dual(&old_blend->base, 0);
++   bool new_dual = new_blend && util_blend_state_is_dual(&new_blend->base, 0);
++
+    ctx->blend = cso;
+    ctx->dirty |= PAN_DIRTY_BLEND;
++
++   if (old_dual != new_dual) {
++      ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
++      panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
++   }
+ }
+ 
+ static void
+@@ -422,7 +433,7 @@ panfrost_set_framebuffer_state(struct pipe_context *pctx,
+    struct panfrost_context *ctx = pan_context(pctx);
+ 
+    util_copy_framebuffer_state(&ctx->pipe_framebuffer, fb);
+-   ctx->batch[PANFROST_BATCH_RENDER] = NULL;
++   ctx->batch = NULL;
+ 
+    /* Hot draw call path needs the mask of active render targets */
+    ctx->fb_rt_mask = 0;
+@@ -603,6 +614,10 @@ panfrost_destroy(struct pipe_context *pipe)
+    struct panfrost_context *panfrost = pan_context(pipe);
+    struct panfrost_device *dev = pan_device(pipe->screen);
+ 
++#ifdef PANFROST_EXP_GL46
++   pan_exp_gl46_context_destroy(pipe);
++#endif
++
+    pan_screen(pipe->screen)->vtbl.context_cleanup(panfrost);
+ 
+    if (dev->arch >= 10) {
+@@ -626,19 +641,22 @@ panfrost_destroy(struct pipe_context *pipe)
+    panfrost_pool_cleanup(&panfrost->shaders);
+    panfrost_afbc_context_destroy(panfrost);
+ 
++   for (unsigned i = 0; i < PAN_MAX_BATCHES; ++i)
++      util_dynarray_fini(&panfrost->batches.slots[i].bos);
++
+    util_dynarray_foreach(&panfrost->global_buffers, struct pipe_resource *, res) {
+       pipe_resource_reference(res, NULL);
+    }
+ 
+    util_dynarray_fini(&panfrost->global_buffers);
+ 
+-   pan_kmod_sync_destroy(dev->kmod.dev, panfrost->in_sync_obj);
++   drmSyncobjDestroy(panfrost_device_fd(dev), panfrost->in_sync_obj);
+    if (panfrost->in_sync_fd != -1) {
+       close(panfrost->in_sync_fd);
+       panfrost->in_sync_fd = -1;
+    }
+ 
+-   pan_kmod_sync_destroy(dev->kmod.dev, panfrost->syncobj);
++   drmSyncobjDestroy(panfrost_device_fd(dev), panfrost->syncobj);
+    ralloc_free(pipe);
+ }
+ 
+@@ -706,12 +724,7 @@ panfrost_emit_write_timestamp(struct panfrost_context *ctx,
+                               const char *reason)
+ {
+    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+-   struct panfrost_batch *batch =
+-      panfrost_get_fresh_render_batch(ctx, reason);
+-   if (!batch) {
+-      mesa_loge("panfrost_emit_write_timestamp failed");
+-      return;
+-   }
++   struct panfrost_batch *batch = panfrost_get_fresh_batch_for_fbo(ctx, reason);
+ 
+    screen->vtbl.emit_write_timestamp(batch, rsrc, offset);
+ }
+@@ -727,6 +740,8 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
+    case PIPE_QUERY_OCCLUSION_COUNTER:
+    case PIPE_QUERY_OCCLUSION_PREDICATE:
+    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE: {
++      if (!query || !query->rsrc)
++         return false;
+       unsigned size = sizeof(uint64_t) * dev->core_id_range;
+ 
+       /* Default to 0 if nothing at all drawn. */
+@@ -1042,7 +1057,7 @@ panfrost_fence_server_sync(struct pipe_context *pctx,
+    int fd = -1;
+    assert(!value);
+ 
+-   ret = pan_kmod_sync_export_file(dev->kmod.dev, f->syncobj, &fd);
++   ret = drmSyncobjExportSyncFile(panfrost_device_fd(dev), f->syncobj, &fd);
+    assert(!ret);
+ 
+    sync_accumulate("panfrost", &ctx->in_sync_fd, fd);
+@@ -1085,7 +1100,8 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+    /* Create a syncobj in a signaled state. Will be updated to point to the
+     * last queued job out_sync every time we submit a new job.
+     */
+-   ret = pan_kmod_sync_create(dev->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED, &ctx->syncobj);
++   ret = drmSyncobjCreate(panfrost_device_fd(dev), DRM_SYNCOBJ_CREATE_SIGNALED,
++                          &ctx->syncobj);
+    if (ret) {
+       ralloc_free(ctx);
+       return NULL;
+@@ -1191,7 +1207,7 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+ 
+    /* Sync object/FD used for NATIVE_FENCE_FD. */
+    ctx->in_sync_fd = -1;
+-   ret = pan_kmod_sync_create(dev->kmod.dev, 0, &ctx->in_sync_obj);
++   ret = drmSyncobjCreate(panfrost_device_fd(dev), 0, &ctx->in_sync_obj);
+    assert(!ret);
+ 
+    ctx->printf.bo =
+@@ -1219,6 +1235,10 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+    if (ret)
+       goto failed;
+ 
++#ifdef PANFROST_EXP_GL46
++   pan_exp_gl46_context_init(gallium);
++#endif
++
+    return gallium;
+ 
+ failed:
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index fdb750b..2141dd1 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -37,12 +37,6 @@
+ 
+ #include "pan_csf.h"
+ 
+-#define PAN_MAX_BATCHES        32
+-#define PAN_MAX_RENDER_BATCHES (PAN_MAX_BATCHES - 1)
+-
+-/* Reserve last slot for compute. */
+-#define PAN_COMPUTE_BATCH_SLOT PAN_MAX_RENDER_BATCHES
+-
+ #define SET_BIT(lval, bit, cond)                                               \
+    if (cond)                                                                   \
+       lval |= (bit);                                                           \
+@@ -153,8 +147,8 @@ struct panfrost_context {
+    /* Map from resources to panfrost_batches */
+    struct hash_table *writers;
+ 
+-   /* Current batches */
+-   struct panfrost_batch *batch[PANFROST_BATCH_TYPE_COUNT];
++   /* Bound job batch */
++   struct panfrost_batch *batch;
+ 
+    /* Within a launch_grid call.. */
+    const struct pipe_grid_info *compute_grid;
+@@ -269,6 +263,9 @@ struct panfrost_context {
+     * detect stale entries when a BO or its handle is recycled.
+     */
+    struct util_dynarray bo_access;
++#ifdef _WIN32
++   bool jm_submit_failed;
++#endif
+ };
+ 
+ /* Corresponds to the CSO */
+@@ -384,6 +381,11 @@ struct panfrost_fs_key {
+ 
+    bool line_smooth;
+ 
++   /* Direct3D 10/11 dual-source blending routes o1 (FRAG_RESULT_DATA1) to
++    * RT0's second blend source (FRAG_RESULT_DATA0, dual_source_blend_index=1)
++    * when RT0 uses SRC1_COLOR / SRC1_ALPHA blend factors. */
++   bool dual_src_blend;
++
+    /* The VS varying layout determines how the FS is compiled (LD_VAR vs
+     * LD_VAR_BUF and byte offsets). Include the full layout in the key so
+     * the disk cache and in-memory variant cache correctly distinguish FS
+@@ -516,6 +518,7 @@ bool panfrost_disk_cache_retrieve(
+    struct panfrost_shader_binary *binary);
+ 
+ void panfrost_disk_cache_init(struct panfrost_screen *screen);
++void panfrost_disk_cache_destroy(struct panfrost_screen *screen);
+ 
+ bool panfrost_nir_remove_fragcolor_stores(nir_shader *s, unsigned nr_cbufs);
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_device.c b/src/gallium/drivers/panfrost/pan_device.c
+index 1bb6348..de1416c 100644
+--- a/src/gallium/drivers/panfrost/pan_device.c
++++ b/src/gallium/drivers/panfrost/pan_device.c
+@@ -17,6 +17,8 @@
+ #include "pan_util.h"
+ #include "wrap.h"
+ 
++extern void __cdecl yunluo_umd_trace(const char *fmt, ...);
++
+ /* DRM_PANFROST_PARAM_TEXTURE_FEATURES0 will return a bitmask of supported
+  * compressed formats, so we offer a helper to test if a format is supported */
+ 
+@@ -35,6 +37,7 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
+ 
+    dev->kmod.dev = pan_kmod_dev_create(fd, PAN_KMOD_DEV_FLAG_OWNS_FD, NULL);
+    if (!dev->kmod.dev) {
++      yunluo_umd_trace("panfrost_open_device: pan_kmod_dev_create FAILED fd=%d", fd);
+       close(fd);
+       return -1;
+    }
+@@ -45,6 +48,9 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
+                               dev->kmod.dev->props.gpu_variant,
+                               dev->core_count,
+                               dev->kmod.dev->props.gpu_features);
++   yunluo_umd_trace("panfrost_open_device: gpu_id=0x%x arch=%u cores=%u model=%s",
++                    dev->kmod.dev->props.gpu_id, dev->arch, dev->core_count,
++                    dev->model ? dev->model->name : "(null)");
+ 
+    /* If we don't recognize the model, bail early */
+    if (!dev->model)
+@@ -61,8 +67,10 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
+    dev->kmod.vm = pan_kmod_vm_create(
+       dev->kmod.dev, PAN_KMOD_VM_FLAG_AUTO_VA | PAN_KMOD_VM_FLAG_TRACK_ACTIVITY,
+       user_va_start, user_va_end - user_va_start);
+-   if (!dev->kmod.vm)
++   if (!dev->kmod.vm) {
++      yunluo_umd_trace("panfrost_open_device: pan_kmod_vm_create FAILED");
+       goto err_free_kmod_dev;
++   }
+ 
+    dev->core_id_range = pan_query_core_id_range(&dev->kmod.dev->props);
+    dev->thread_tls_alloc = pan_query_thread_tls_alloc(&dev->kmod.dev->props);
+@@ -102,8 +110,10 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
+    if (dev->arch < 10) {
+       dev->tiler_heap = panfrost_bo_create(
+          dev, 128 * 1024 * 1024, PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap");
+-      if (!dev->tiler_heap)
++      if (!dev->tiler_heap) {
++         yunluo_umd_trace("panfrost_open_device: tiler_heap 128MB alloc FAILED");
+          goto err_free_kmod_dev;
++      }
+    }
+ 
+    pthread_mutex_init(&dev->submit_lock, NULL);
+@@ -111,10 +121,13 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
+    /* Done once on init */
+    dev->sample_positions = panfrost_bo_create(
+       dev, pan_sample_positions_buffer_size(), 0, "Sample positions");
+-   if (!dev->sample_positions)
++   if (!dev->sample_positions) {
++      yunluo_umd_trace("panfrost_open_device: sample_positions alloc FAILED");
+       goto err_free_kmod_dev;
++   }
+ 
+    pan_upload_sample_positions(dev->sample_positions->ptr.cpu);
++   yunluo_umd_trace("panfrost_open_device: OK");
+    return 0;
+ 
+ err_free_kmod_dev:
+diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+index 3512273..a46ce75 100644
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -12,6 +12,7 @@
+ #include <xf86drm.h>
+ #include "renderonly/renderonly.h"
+ #include "util/bitset.h"
++#include <pthread.h>
+ #include "util/list.h"
+ #include "util/sparse_array.h"
+ #include "util/timespec.h"
+diff --git a/src/gallium/drivers/panfrost/pan_disk_cache.c b/src/gallium/drivers/panfrost/pan_disk_cache.c
+index da71cdf..4386155 100644
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -20,7 +20,6 @@
+ 
+ #ifdef ENABLE_SHADER_CACHE
+ static bool debug = false;
+-#endif
+ 
+ /**
+  * Compute a disk cache key for the given uncompiled shader and shader key.
+@@ -51,7 +50,6 @@ panfrost_disk_cache_store(struct disk_cache *cache,
+                           const struct panfrost_shader_key *key,
+                           const struct panfrost_shader_binary *binary)
+ {
+-#ifdef ENABLE_SHADER_CACHE
+    if (!cache)
+       return;
+ 
+@@ -83,7 +81,6 @@ panfrost_disk_cache_store(struct disk_cache *cache,
+ 
+    disk_cache_put(cache, cache_key, blob.data, blob.size, NULL);
+    blob_finish(&blob);
+-#endif
+ }
+ 
+ /**
+@@ -95,7 +92,6 @@ panfrost_disk_cache_retrieve(struct disk_cache *cache,
+                              const struct panfrost_shader_key *key,
+                              struct panfrost_shader_binary *binary)
+ {
+-#ifdef ENABLE_SHADER_CACHE
+    if (!cache)
+       return false;
+ 
+@@ -134,9 +130,6 @@ panfrost_disk_cache_retrieve(struct disk_cache *cache,
+    free(buffer);
+ 
+    return true;
+-#else
+-   return false;
+-#endif
+ }
+ 
+ /**
+@@ -145,7 +138,6 @@ panfrost_disk_cache_retrieve(struct disk_cache *cache,
+ void
+ panfrost_disk_cache_init(struct panfrost_screen *screen)
+ {
+-#ifdef ENABLE_SHADER_CACHE
+    const char *renderer = screen->base.get_name(&screen->base);
+ 
+    const struct build_id_note *note =
+@@ -163,5 +155,789 @@ panfrost_disk_cache_init(struct panfrost_screen *screen)
+    driver_flags |= ((uint64_t)pan_get_compiler_flags(screen->dev.arch)) << 32;
+ 
+    screen->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
++}
++
++void
++panfrost_disk_cache_destroy(struct panfrost_screen *screen)
++{
++   if (screen->disk_cache) {
++      disk_cache_destroy(screen->disk_cache);
++      screen->disk_cache = NULL;
++   }
++}
++
++#elif defined(_WIN32)
++
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++
++/* Zero-dependency two-tier Win32 shader cache (in-process RAM + persistent disk)
++ * for ARM64 and WoW64 x86 WDDM UMD builds where Mesa's POSIX/zlib disk_cache
++ * is not compiled in.
++ */
++
++#define PAN_WIN_CACHE_MAGIC       0x534D5052u /* 'RPMS' */
++#define PAN_WIN_CACHE_VERSION     1u
++#define PAN_WIN_CACHE_MAX_BINARY  (4u * 1024u * 1024u)
++#define PAN_WIN_CACHE_SETS        256u
++#define PAN_WIN_CACHE_WAYS        4u
++#define PAN_WIN_CACHE_PATH_CAP    512u
++
++struct pan_win_cache_file_hdr {
++   uint32_t magic;
++   uint32_t version;
++   uint8_t key[BLAKE3_OUT_LEN];
++   uint32_t binary_size;
++   uint32_t info_size;
++   uint32_t sysvals_size;
++   uint32_t reserved;
++   uint8_t payload_blake3[BLAKE3_OUT_LEN];
++};
++
++struct pan_win_ram_entry {
++   bool valid;
++   uint8_t key[BLAKE3_OUT_LEN];
++   uint32_t binary_size;
++   void *binary_data;
++   struct pan_shader_info info;
++   struct panfrost_sysvals sysvals;
++};
++
++struct pan_win_ram_set {
++   uint8_t next_victim;
++   struct pan_win_ram_entry ways[PAN_WIN_CACHE_WAYS];
++};
++
++struct pan_win_shader_cache {
++   SRWLOCK lock;
++   uint8_t driver_fingerprint[BLAKE3_OUT_LEN];
++   bool disk_enabled;
++   bool stats_enabled;
++   wchar_t root_dir[PAN_WIN_CACHE_PATH_CAP];
++   uint8_t bucket_created[256];
++   volatile LONG tmp_seq;
++   volatile LONG ram_hits;
++   volatile LONG disk_hits;
++   volatile LONG misses;
++   volatile LONG stores;
++   volatile LONG disk_writes;
++#ifdef PANFROST_EXP_GL46
++   volatile LONG corrupt_evictions;
++#endif
++   struct pan_win_ram_set sets[PAN_WIN_CACHE_SETS];
++};
++
++static bool
++pan_win_env_flag_enabled(const wchar_t *name)
++{
++   wchar_t buf[32];
++   DWORD n = GetEnvironmentVariableW(name, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
++   if (n == 0 || n >= (DWORD)(sizeof(buf) / sizeof(buf[0])))
++      return false;
++   return (buf[0] != L'0' && buf[0] != L'\0' && buf[0] != L'f' && buf[0] != L'F' &&
++           buf[0] != L'n' && buf[0] != L'N');
++}
++
++static bool
++pan_win_ensure_dir_exists(const wchar_t *dir)
++{
++   if (!dir || !dir[0])
++      return false;
++   if (CreateDirectoryW(dir, NULL))
++      return true;
++   DWORD err = GetLastError();
++   return err == ERROR_ALREADY_EXISTS;
++}
++
++static bool
++pan_win_mkdir_recursive(const wchar_t *path)
++{
++   wchar_t tmp[PAN_WIN_CACHE_PATH_CAP];
++   size_t len = wcslen(path);
++   if (len == 0 || len >= PAN_WIN_CACHE_PATH_CAP)
++      return false;
++   memcpy(tmp, path, (len + 1) * sizeof(wchar_t));
++
++   while (len > 3 && (tmp[len - 1] == L'\\' || tmp[len - 1] == L'/'))
++      tmp[--len] = L'\0';
++
++   size_t start = 0;
++   if (len >= 2 && tmp[1] == L':')
++      start = 3;
++   else if (len >= 2 && tmp[0] == L'\\' && tmp[1] == L'\\')
++      start = 2;
++
++   for (size_t i = start; i < len; ++i) {
++      if (tmp[i] == L'\\' || tmp[i] == L'/') {
++         wchar_t saved = tmp[i];
++         tmp[i] = L'\0';
++         if (tmp[0] != L'\0')
++            pan_win_ensure_dir_exists(tmp);
++         tmp[i] = saved;
++      }
++   }
++   return pan_win_ensure_dir_exists(tmp);
++}
++
++static void
++pan_win_format_hex_w(const uint8_t *bytes, size_t count, wchar_t *out)
++{
++   static const wchar_t hex[16] = L"0123456789abcdef";
++   for (size_t i = 0; i < count; ++i) {
++      out[i * 2] = hex[(bytes[i] >> 4) & 0xFu];
++      out[i * 2 + 1] = hex[bytes[i] & 0xFu];
++   }
++   out[count * 2] = L'\0';
++}
++
++static bool
++pan_win_build_entry_paths(const struct pan_win_shader_cache *wc,
++                          const uint8_t key[BLAKE3_OUT_LEN],
++                          wchar_t *bucket_dir, size_t bucket_cap,
++                          wchar_t *file_path, size_t file_cap)
++{
++   wchar_t hex_key[BLAKE3_OUT_LEN * 2 + 1];
++   pan_win_format_hex_w(key, BLAKE3_OUT_LEN, hex_key);
++
++   int nb = _snwprintf(bucket_dir, bucket_cap, L"%ls\\%c%c",
++                       wc->root_dir, hex_key[0], hex_key[1]);
++   if (nb <= 0 || (size_t)nb >= bucket_cap)
++      return false;
++
++   int nf = _snwprintf(file_path, file_cap, L"%ls\\%ls.bin",
++                       bucket_dir, hex_key);
++   if (nf <= 0 || (size_t)nf >= file_cap)
++      return false;
++
++   return true;
++}
++
++static void
++pan_win_compute_key(const struct pan_win_shader_cache *wc,
++                    const struct panfrost_uncompiled_shader *uncompiled,
++                    const struct panfrost_shader_key *shader_key,
++                    uint8_t out_key[BLAKE3_OUT_LEN])
++{
++   struct mesa_blake3 hasher;
++   _mesa_blake3_init(&hasher);
++   _mesa_blake3_update(&hasher, wc->driver_fingerprint, sizeof(wc->driver_fingerprint));
++   _mesa_blake3_update(&hasher, uncompiled->nir_blake3, sizeof(uncompiled->nir_blake3));
++   _mesa_blake3_update(&hasher, shader_key, sizeof(*shader_key));
++   _mesa_blake3_final(&hasher, out_key);
++}
++
++static void
++pan_win_compute_payload_hash(const void *bin_data, uint32_t bin_size,
++                             const struct pan_shader_info *info,
++                             const struct panfrost_sysvals *sysvals,
++                             uint8_t out_hash[BLAKE3_OUT_LEN])
++{
++   struct mesa_blake3 hasher;
++   _mesa_blake3_init(&hasher);
++   if (bin_size > 0 && bin_data)
++      _mesa_blake3_update(&hasher, bin_data, bin_size);
++   _mesa_blake3_update(&hasher, info, sizeof(*info));
++   _mesa_blake3_update(&hasher, sysvals, sizeof(*sysvals));
++   _mesa_blake3_final(&hasher, out_hash);
++}
++
++static void
++pan_win_ram_insert(struct pan_win_shader_cache *wc,
++                   const uint8_t key[BLAKE3_OUT_LEN],
++                   const void *bin_data, uint32_t bin_size,
++                   const struct pan_shader_info *info,
++                   const struct panfrost_sysvals *sysvals)
++{
++   void *copy = NULL;
++   if (bin_size > 0) {
++      copy = malloc(bin_size);
++      if (!copy)
++         return;
++      memcpy(copy, bin_data, bin_size);
++   }
++
++   AcquireSRWLockExclusive(&wc->lock);
++
++   struct pan_win_ram_set *set = &wc->sets[key[0]];
++   for (unsigned w = 0; w < PAN_WIN_CACHE_WAYS; ++w) {
++      if (set->ways[w].valid &&
++          memcmp(set->ways[w].key, key, BLAKE3_OUT_LEN) == 0) {
++         ReleaseSRWLockExclusive(&wc->lock);
++         free(copy);
++         return;
++      }
++   }
++
++   unsigned slot = set->next_victim & (PAN_WIN_CACHE_WAYS - 1u);
++   for (unsigned w = 0; w < PAN_WIN_CACHE_WAYS; ++w) {
++      if (!set->ways[w].valid) {
++         slot = w;
++         break;
++      }
++   }
++   set->next_victim = (uint8_t)((slot + 1u) & (PAN_WIN_CACHE_WAYS - 1u));
++
++   struct pan_win_ram_entry *e = &set->ways[slot];
++   void *old_buf = e->binary_data;
++   e->valid = true;
++   memcpy(e->key, key, BLAKE3_OUT_LEN);
++   e->binary_size = bin_size;
++   e->binary_data = copy;
++   e->info = *info;
++   e->sysvals = *sysvals;
++
++   ReleaseSRWLockExclusive(&wc->lock);
++   free(old_buf);
++}
++
++static bool
++pan_win_ram_lookup(struct pan_win_shader_cache *wc,
++                   const uint8_t key[BLAKE3_OUT_LEN],
++                   struct panfrost_shader_binary *out)
++{
++   bool found = false;
++
++   AcquireSRWLockShared(&wc->lock);
++
++   const struct pan_win_ram_set *set = &wc->sets[key[0]];
++   for (unsigned w = 0; w < PAN_WIN_CACHE_WAYS; ++w) {
++      const struct pan_win_ram_entry *e = &set->ways[w];
++      if (!e->valid || memcmp(e->key, key, BLAKE3_OUT_LEN) != 0)
++         continue;
++
++      out->binary = UTIL_DYNARRAY_INIT;
++      if (e->binary_size > 0) {
++         void *dst = util_dynarray_resize_bytes(&out->binary, e->binary_size, 1);
++         if (!dst) {
++            util_dynarray_fini(&out->binary);
++            break;
++         }
++         memcpy(dst, e->binary_data, e->binary_size);
++      }
++      out->info = e->info;
++      out->sysvals = e->sysvals;
++      found = true;
++      break;
++   }
++
++   ReleaseSRWLockShared(&wc->lock);
++   return found;
++}
++
++static bool
++pan_win_read_exact(HANDLE h, void *buf, DWORD bytes)
++{
++   uint8_t *p = (uint8_t *)buf;
++   DWORD done = 0;
++   while (done < bytes) {
++      DWORD chunk = 0;
++      if (!ReadFile(h, p + done, bytes - done, &chunk, NULL) || chunk == 0)
++         return false;
++      done += chunk;
++   }
++   return true;
++}
++
++static bool
++pan_win_write_exact(HANDLE h, const void *buf, DWORD bytes)
++{
++   const uint8_t *p = (const uint8_t *)buf;
++   DWORD done = 0;
++   while (done < bytes) {
++      DWORD chunk = 0;
++      if (!WriteFile(h, p + done, bytes - done, &chunk, NULL) || chunk == 0)
++         return false;
++      done += chunk;
++   }
++   return true;
++}
++
++static bool
++pan_win_disk_lookup(struct pan_win_shader_cache *wc,
++                    const uint8_t key[BLAKE3_OUT_LEN],
++                    struct panfrost_shader_binary *out)
++{
++   if (!wc->disk_enabled)
++      return false;
++
++   wchar_t bucket_dir[PAN_WIN_CACHE_PATH_CAP];
++   wchar_t file_path[PAN_WIN_CACHE_PATH_CAP];
++   if (!pan_win_build_entry_paths(wc, key, bucket_dir, PAN_WIN_CACHE_PATH_CAP,
++                                  file_path, PAN_WIN_CACHE_PATH_CAP))
++      return false;
++
++   HANDLE h = CreateFileW(file_path, GENERIC_READ,
++                          FILE_SHARE_READ | FILE_SHARE_DELETE,
++                          NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++   if (h == INVALID_HANDLE_VALUE)
++      return false;
++
++   LARGE_INTEGER fsz;
++   bool ok = false;
++   bool corrupt = false;
++   struct pan_win_cache_file_hdr hdr;
++   void *code_buf = NULL;
++   struct pan_shader_info info;
++   struct panfrost_sysvals sysvals;
++
++   if (!GetFileSizeEx(h, &fsz) ||
++       fsz.QuadPart < (LONGLONG)sizeof(hdr) ||
++       fsz.QuadPart > (LONGLONG)(sizeof(hdr) + PAN_WIN_CACHE_MAX_BINARY +
++                                 sizeof(info) + sizeof(sysvals))) {
++      corrupt = true;
++      goto done;
++   }
++
++   if (!pan_win_read_exact(h, &hdr, (DWORD)sizeof(hdr))) {
++      corrupt = true;
++      goto done;
++   }
++
++   if (hdr.magic != PAN_WIN_CACHE_MAGIC ||
++       hdr.version != PAN_WIN_CACHE_VERSION ||
++       memcmp(hdr.key, key, BLAKE3_OUT_LEN) != 0 ||
++       hdr.binary_size > PAN_WIN_CACHE_MAX_BINARY ||
++       hdr.info_size != (uint32_t)sizeof(info) ||
++       hdr.sysvals_size != (uint32_t)sizeof(sysvals)) {
++      corrupt = true;
++      goto done;
++   }
++
++   LONGLONG expected_size = (LONGLONG)sizeof(hdr) + (LONGLONG)hdr.binary_size +
++                            (LONGLONG)sizeof(info) + (LONGLONG)sizeof(sysvals);
++   if (fsz.QuadPart != expected_size) {
++      corrupt = true;
++      goto done;
++   }
++
++   if (hdr.binary_size > 0) {
++      code_buf = malloc(hdr.binary_size);
++      if (!code_buf)
++         goto done;
++      if (!pan_win_read_exact(h, code_buf, (DWORD)hdr.binary_size)) {
++         corrupt = true;
++         goto done;
++      }
++   }
++
++   if (!pan_win_read_exact(h, &info, (DWORD)sizeof(info)) ||
++       !pan_win_read_exact(h, &sysvals, (DWORD)sizeof(sysvals))) {
++      corrupt = true;
++      goto done;
++   }
++
++   uint8_t check_hash[BLAKE3_OUT_LEN];
++   pan_win_compute_payload_hash(code_buf, hdr.binary_size, &info, &sysvals, check_hash);
++   if (memcmp(check_hash, hdr.payload_blake3, BLAKE3_OUT_LEN) != 0) {
++      corrupt = true;
++      goto done;
++   }
++
++   out->binary = UTIL_DYNARRAY_INIT;
++   if (hdr.binary_size > 0) {
++      void *dst = util_dynarray_resize_bytes(&out->binary, hdr.binary_size, 1);
++      if (!dst) {
++         util_dynarray_fini(&out->binary);
++         goto done;
++      }
++      memcpy(dst, code_buf, hdr.binary_size);
++   }
++   out->info = info;
++   out->sysvals = sysvals;
++   ok = true;
++
++done:
++   CloseHandle(h);
++   if (corrupt) {
++      DeleteFileW(file_path);
++#ifdef PANFROST_EXP_GL46
++      InterlockedIncrement(&wc->corrupt_evictions);
+ #endif
++   }
++   if (ok)
++      pan_win_ram_insert(wc, key, code_buf, hdr.binary_size, &info, &sysvals);
++   free(code_buf);
++   return ok;
+ }
++
++static void
++pan_win_disk_store(struct pan_win_shader_cache *wc,
++                   const uint8_t key[BLAKE3_OUT_LEN],
++                   const struct panfrost_shader_binary *binary)
++{
++   if (!wc->disk_enabled)
++      return;
++   if (binary->binary.size > PAN_WIN_CACHE_MAX_BINARY)
++      return;
++
++   wchar_t bucket_dir[PAN_WIN_CACHE_PATH_CAP];
++   wchar_t file_path[PAN_WIN_CACHE_PATH_CAP];
++   if (!pan_win_build_entry_paths(wc, key, bucket_dir, PAN_WIN_CACHE_PATH_CAP,
++                                  file_path, PAN_WIN_CACHE_PATH_CAP))
++      return;
++
++   if (GetFileAttributesW(file_path) != INVALID_FILE_ATTRIBUTES)
++      return;
++
++   if (!wc->bucket_created[key[0]]) {
++      if (pan_win_ensure_dir_exists(bucket_dir))
++         wc->bucket_created[key[0]] = 1;
++      else
++         return;
++   }
++
++   LONG seq = InterlockedIncrement(&wc->tmp_seq);
++   wchar_t tmp_path[PAN_WIN_CACHE_PATH_CAP];
++   int nt = _snwprintf(tmp_path, PAN_WIN_CACHE_PATH_CAP,
++                       L"%ls.t%lu.%lu.%ld",
++                       file_path,
++                       (unsigned long)GetCurrentProcessId(),
++                       (unsigned long)GetCurrentThreadId(),
++                       (long)seq);
++   if (nt <= 0 || (size_t)nt >= PAN_WIN_CACHE_PATH_CAP)
++      return;
++
++   HANDLE h = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
++                          FILE_ATTRIBUTE_NORMAL, NULL);
++   if (h == INVALID_HANDLE_VALUE)
++      return;
++
++   struct pan_win_cache_file_hdr hdr;
++   memset(&hdr, 0, sizeof(hdr));
++   hdr.magic = PAN_WIN_CACHE_MAGIC;
++   hdr.version = PAN_WIN_CACHE_VERSION;
++   memcpy(hdr.key, key, BLAKE3_OUT_LEN);
++   hdr.binary_size = (uint32_t)binary->binary.size;
++   hdr.info_size = (uint32_t)sizeof(binary->info);
++   hdr.sysvals_size = (uint32_t)sizeof(binary->sysvals);
++   pan_win_compute_payload_hash(binary->binary.data, hdr.binary_size,
++                                &binary->info, &binary->sysvals,
++                                hdr.payload_blake3);
++
++   bool ok = pan_win_write_exact(h, &hdr, (DWORD)sizeof(hdr));
++   if (ok && hdr.binary_size > 0)
++      ok = pan_win_write_exact(h, binary->binary.data, (DWORD)hdr.binary_size);
++   if (ok)
++      ok = pan_win_write_exact(h, &binary->info, (DWORD)sizeof(binary->info));
++   if (ok)
++      ok = pan_win_write_exact(h, &binary->sysvals, (DWORD)sizeof(binary->sysvals));
++
++   CloseHandle(h);
++
++   if (ok && MoveFileExW(tmp_path, file_path, MOVEFILE_REPLACE_EXISTING)) {
++      InterlockedIncrement(&wc->disk_writes);
++   } else {
++      DeleteFileW(tmp_path);
++   }
++}
++
++static bool
++pan_win_try_root(struct pan_win_shader_cache *wc, const wchar_t *base,
++                 bool append_subdirs)
++{
++   if (!base || !base[0])
++      return false;
++
++#ifdef PANFROST_EXP_GL46
++#if defined(_M_ARM64) || defined(__aarch64__)
++   const wchar_t *arch = L"arm64";
++#elif defined(_M_X64) || defined(__x86_64__)
++   const wchar_t *arch = L"x64";
++#else
++   const wchar_t *arch = L"x86";
++#endif
++#else
++   const wchar_t *arch = (sizeof(void *) == 8) ? L"arm64" : L"x86";
++#endif
++   int n;
++   if (append_subdirs) {
++#ifdef PANFROST_EXP_GL46
++      n = _snwprintf(wc->root_dir, PAN_WIN_CACHE_PATH_CAP,
++                     L"%ls\\RennsProject\\MaliShaderCacheExp\\v1\\%ls", base, arch);
++#else
++      n = _snwprintf(wc->root_dir, PAN_WIN_CACHE_PATH_CAP,
++                     L"%ls\\RennsProject\\MaliShaderCache\\v1\\%ls", base, arch);
++#endif
++   } else {
++      n = _snwprintf(wc->root_dir, PAN_WIN_CACHE_PATH_CAP,
++                     L"%ls\\v1\\%ls", base, arch);
++   }
++   if (n <= 0 || (size_t)n >= PAN_WIN_CACHE_PATH_CAP)
++      return false;
++
++   return pan_win_mkdir_recursive(wc->root_dir);
++}
++
++void
++panfrost_disk_cache_store(struct disk_cache *cache,
++                          const struct panfrost_uncompiled_shader *uncompiled,
++                          const struct panfrost_shader_key *key,
++                          const struct panfrost_shader_binary *binary)
++{
++   if (!cache || !uncompiled || !key || !binary)
++      return;
++
++   PAN_TRACE_FUNC(PAN_TRACE_GL_DISK_CACHE);
++
++   struct pan_win_shader_cache *wc = (struct pan_win_shader_cache *)cache;
++   uint8_t cache_key[BLAKE3_OUT_LEN];
++   pan_win_compute_key(wc, uncompiled, key, cache_key);
++
++   InterlockedIncrement(&wc->stores);
++   pan_win_ram_insert(wc, cache_key, binary->binary.data,
++                      (uint32_t)binary->binary.size,
++                      &binary->info, &binary->sysvals);
++   pan_win_disk_store(wc, cache_key, binary);
++}
++
++bool
++panfrost_disk_cache_retrieve(struct disk_cache *cache,
++                             const struct panfrost_uncompiled_shader *uncompiled,
++                             const struct panfrost_shader_key *key,
++                             struct panfrost_shader_binary *binary)
++{
++   if (!cache || !uncompiled || !key || !binary)
++      return false;
++
++   PAN_TRACE_FUNC(PAN_TRACE_GL_DISK_CACHE);
++
++   struct pan_win_shader_cache *wc = (struct pan_win_shader_cache *)cache;
++   uint8_t cache_key[BLAKE3_OUT_LEN];
++   pan_win_compute_key(wc, uncompiled, key, cache_key);
++
++   if (pan_win_ram_lookup(wc, cache_key, binary)) {
++      InterlockedIncrement(&wc->ram_hits);
++      return true;
++   }
++
++   if (pan_win_disk_lookup(wc, cache_key, binary)) {
++      InterlockedIncrement(&wc->disk_hits);
++      return true;
++   }
++
++   InterlockedIncrement(&wc->misses);
++   return false;
++}
++
++void
++panfrost_disk_cache_init(struct panfrost_screen *screen)
++{
++   if (!screen)
++      return;
++
++   if (pan_win_env_flag_enabled(L"MALI_SHADER_CACHE_DISABLE")
++#ifdef PANFROST_EXP_GL46
++       || pan_win_env_flag_enabled(L"PANFROST_EXP_CACHE_DISABLE")
++#endif
++   ) {
++      screen->disk_cache = NULL;
++      return;
++   }
++
++   struct pan_win_shader_cache *wc =
++      (struct pan_win_shader_cache *)calloc(1, sizeof(*wc));
++   if (!wc) {
++      screen->disk_cache = NULL;
++      return;
++   }
++
++   InitializeSRWLock(&wc->lock);
++   wc->stats_enabled = pan_win_env_flag_enabled(L"MALI_SHADER_CACHE_STATS")
++#ifdef PANFROST_EXP_GL46
++                       || pan_win_env_flag_enabled(L"PANFROST_EXP_CACHE_STATS")
++#endif
++   ;
++
++   /* Build a deterministic driver + ABI + PE-image fingerprint so any driver
++    * rebuild, struct layout change, or compiler flag change automatically
++    * invalidates stale cached shaders. */
++   struct mesa_blake3 fp;
++   _mesa_blake3_init(&fp);
++#ifdef PANFROST_EXP_GL46
++   static const char tag[] = "RPMS-exp-gl46-v2|" __DATE__ "|" __TIME__;
++#else
++   static const char tag[] = "RPMS-v1|" __DATE__ "|" __TIME__;
++#endif
++   _mesa_blake3_update(&fp, tag, sizeof(tag));
++
++   const char *renderer = screen->base.get_name(&screen->base);
++   if (renderer)
++      _mesa_blake3_update(&fp, renderer, strlen(renderer));
++
++   uint64_t meta[8];
++   meta[0] = (uint64_t)sizeof(void *);
++   meta[1] = (uint64_t)sizeof(struct pan_shader_info);
++   meta[2] = (uint64_t)sizeof(struct panfrost_sysvals);
++   meta[3] = (uint64_t)sizeof(struct panfrost_shader_key);
++   meta[4] = (uint64_t)screen->dev.debug;
++   meta[5] = ((uint64_t)screen->dev.arch << 32) |
++             (uint64_t)pan_get_compiler_flags(screen->dev.arch);
++   meta[6] = (uint64_t)panfrost_device_gpu_id(&screen->dev);
++   meta[7] = (uint64_t)PAN_WIN_CACHE_VERSION;
++   _mesa_blake3_update(&fp, meta, sizeof(meta));
++
++   HMODULE hmod = NULL;
++   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                          (LPCWSTR)(uintptr_t)&panfrost_disk_cache_init,
++                          &hmod) && hmod) {
++      const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)hmod;
++      if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 &&
++          dos->e_lfanew < 4096) {
++         const IMAGE_NT_HEADERS *nt =
++            (const IMAGE_NT_HEADERS *)((const uint8_t *)hmod + dos->e_lfanew);
++         if (nt->Signature == IMAGE_NT_SIGNATURE) {
++            uint32_t pe_sig[3];
++            pe_sig[0] = nt->FileHeader.TimeDateStamp;
++            pe_sig[1] = nt->OptionalHeader.SizeOfImage;
++            pe_sig[2] = nt->OptionalHeader.CheckSum;
++            _mesa_blake3_update(&fp, pe_sig, sizeof(pe_sig));
++         }
++      }
++   }
++   _mesa_blake3_final(&fp, wc->driver_fingerprint);
++
++   wchar_t env_dir[MAX_PATH];
++   DWORD n = 0;
++#ifdef PANFROST_EXP_GL46
++   n = GetEnvironmentVariableW(L"PANFROST_EXP_CACHE_DIR", env_dir, MAX_PATH);
++   if (n > 0 && n < MAX_PATH) {
++      wc->disk_enabled = pan_win_try_root(wc, env_dir, false);
++   }
++#endif
++   if (!wc->disk_enabled) {
++      n = GetEnvironmentVariableW(L"MALI_SHADER_CACHE_DIR", env_dir, MAX_PATH);
++      if (n > 0 && n < MAX_PATH) {
++         wc->disk_enabled = pan_win_try_root(wc, env_dir, false);
++      }
++   }
++   if (!wc->disk_enabled) {
++      n = GetEnvironmentVariableW(L"LOCALAPPDATA", env_dir, MAX_PATH);
++      if (n > 0 && n < MAX_PATH)
++         wc->disk_enabled = pan_win_try_root(wc, env_dir, true);
++   }
++   if (!wc->disk_enabled) {
++      n = GetEnvironmentVariableW(L"TEMP", env_dir, MAX_PATH);
++      if (n > 0 && n < MAX_PATH)
++         wc->disk_enabled = pan_win_try_root(wc, env_dir, true);
++   }
++
++   screen->disk_cache = (struct disk_cache *)wc;
++}
++
++void
++panfrost_disk_cache_destroy(struct panfrost_screen *screen)
++{
++   if (!screen || !screen->disk_cache)
++      return;
++
++   struct pan_win_shader_cache *wc =
++      (struct pan_win_shader_cache *)screen->disk_cache;
++   screen->disk_cache = NULL;
++
++   if (wc->stats_enabled) {
++      fprintf(stderr,
++              "[mali shader cache] ram_hits=%ld disk_hits=%ld misses=%ld stores=%ld disk_writes=%ld disk=%s\n",
++              (long)wc->ram_hits, (long)wc->disk_hits, (long)wc->misses,
++              (long)wc->stores, (long)wc->disk_writes,
++              wc->disk_enabled ? "on" : "off");
++   }
++
++   for (unsigned s = 0; s < PAN_WIN_CACHE_SETS; ++s) {
++      for (unsigned w = 0; w < PAN_WIN_CACHE_WAYS; ++w) {
++         free(wc->sets[s].ways[w].binary_data);
++      }
++   }
++
++   free(wc);
++}
++
++#ifdef PANFROST_EXP_GL46
++#include "pan_exp_gl46.h"
++
++void
++pan_exp_disk_cache_get_stats(struct disk_cache *cache,
++                             struct pan_exp_cache_stats *out)
++{
++   if (!out)
++      return;
++   memset(out, 0, sizeof(*out));
++   if (!cache)
++      return;
++   const struct pan_win_shader_cache *wc =
++      (const struct pan_win_shader_cache *)cache;
++   out->ram_hits = (uint32_t)wc->ram_hits;
++   out->disk_hits = (uint32_t)wc->disk_hits;
++   out->misses = (uint32_t)wc->misses;
++   out->stores = (uint32_t)wc->stores;
++   out->disk_writes = (uint32_t)wc->disk_writes;
++   out->corrupt_evictions = (uint32_t)wc->corrupt_evictions;
++   out->disk_enabled = wc->disk_enabled;
++}
++
++bool
++pan_exp_disk_cache_get_entry_path(struct disk_cache *cache,
++                                  const struct panfrost_uncompiled_shader *uncompiled,
++                                  const struct panfrost_shader_key *key,
++                                  wchar_t *out_path, size_t out_path_cap)
++{
++   if (!cache || !uncompiled || !key || !out_path || out_path_cap == 0)
++      return false;
++   const struct pan_win_shader_cache *wc =
++      (const struct pan_win_shader_cache *)cache;
++   if (!wc->disk_enabled)
++      return false;
++   uint8_t cache_key[BLAKE3_OUT_LEN];
++   pan_win_compute_key(wc, uncompiled, key, cache_key);
++   wchar_t bucket_dir[PAN_WIN_CACHE_PATH_CAP];
++   return pan_win_build_entry_paths(wc, cache_key, bucket_dir,
++                                    PAN_WIN_CACHE_PATH_CAP,
++                                    out_path, out_path_cap);
++}
++#endif
++
++#else
++
++void
++panfrost_disk_cache_store(struct disk_cache *cache,
++                          const struct panfrost_uncompiled_shader *uncompiled,
++                          const struct panfrost_shader_key *key,
++                          const struct panfrost_shader_binary *binary)
++{
++   (void)cache;
++   (void)uncompiled;
++   (void)key;
++   (void)binary;
++}
++
++bool
++panfrost_disk_cache_retrieve(struct disk_cache *cache,
++                             const struct panfrost_uncompiled_shader *uncompiled,
++                             const struct panfrost_shader_key *key,
++                             struct panfrost_shader_binary *binary)
++{
++   (void)cache;
++   (void)uncompiled;
++   (void)key;
++   (void)binary;
++   return false;
++}
++
++void
++panfrost_disk_cache_init(struct panfrost_screen *screen)
++{
++   (void)screen;
++}
++
++void
++panfrost_disk_cache_destroy(struct panfrost_screen *screen)
++{
++   (void)screen;
++}
++
++#endif
+diff --git a/src/gallium/drivers/panfrost/pan_fb_preload.c b/src/gallium/drivers/panfrost/pan_fb_preload.c
+index 3b44ded..e050b47 100644
+--- a/src/gallium/drivers/panfrost/pan_fb_preload.c
++++ b/src/gallium/drivers/panfrost/pan_fb_preload.c
+@@ -62,9 +62,9 @@ enum pan_preload_resource_table {
+ };
+ 
+ struct pan_preload_surface {
+-   gl_frag_result loc              : 4;
+-   nir_alu_type type               : 8;
+-   enum mali_texture_dimension dim : 3;
++   unsigned loc                    : 4;
++   unsigned type                   : 8;
++   unsigned dim                    : 3;
+    bool array                      : 1;
+    unsigned samples                : 5;
+ };
+@@ -84,9 +84,9 @@ struct pan_preload_shader_data {
+ struct pan_preload_rsd_key {
+    struct {
+       enum pipe_format format;
+-      nir_alu_type type               : 8;
++      unsigned type                   : 8;
+       unsigned samples                : 5;
+-      enum mali_texture_dimension dim : 3;
++      unsigned dim                    : 3;
+       bool array                      : 1;
+    } rts[8], z, s;
+ };
+@@ -540,7 +540,10 @@ pan_preload_get_shader(struct pan_fb_preload_cache *cache,
+    for (unsigned i = 0; i < active_count; ++i)
+       BITSET_SET(b.shader->info.textures_used, i);
+ 
++   extern void __cdecl yunluo_umd_trace(const char *fmt, ...);
++   yunluo_umd_trace("preload_shader: preprocess sig=%s", sig);
+    pan_preprocess_nir(b.shader, PAN_ARCH);
++   yunluo_umd_trace("preload_shader: postprocess sig=%s", sig);
+    pan_postprocess_nir(b.shader, &inputs, &shader->info);
+ 
+    if (PAN_ARCH == 4) {
+@@ -548,12 +551,16 @@ pan_preload_get_shader(struct pan_fb_preload_cache *cache,
+                lower_sampler_parameters, nir_metadata_control_flow, NULL);
+    }
+ 
++   yunluo_umd_trace("preload_shader: compile sig=%s", sig);
+    pan_shader_compile(b.shader, &inputs, &binary, &shader->info);
++   yunluo_umd_trace("preload_shader: upload size=%u sig=%s", binary.size, sig);
+ 
+    shader->key = *key;
+    shader->address =
+       pan_pool_upload_aligned(cache->shaders.pool, binary.data,
+                               binary.size, PAN_ARCH >= 6 ? 128 : 64);
++   yunluo_umd_trace("preload_shader: OK gpu=0x%llx sig=%s",
++                    (unsigned long long)shader->address, sig);
+ 
+    util_dynarray_fini(&binary);
+    ralloc_free(b.shader);
+diff --git a/src/gallium/drivers/panfrost/pan_fb_preload.h b/src/gallium/drivers/panfrost/pan_fb_preload.h
+index 43c508c..e0e2c59 100644
+--- a/src/gallium/drivers/panfrost/pan_fb_preload.h
++++ b/src/gallium/drivers/panfrost/pan_fb_preload.h
+@@ -6,6 +6,7 @@
+ #ifndef __PAN_FB_PRELOAD_H
+ #define __PAN_FB_PRELOAD_H
+ 
++#include <pthread.h>
+ #include "util/format/u_format.h"
+ #include "pan_desc.h"
+ #include "pan_pool.h"
+diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+index ce6e1d9..081f7ab 100644
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -13,12 +13,18 @@
+ #include "pan_context.h"
+ #include "pan_fb_preload.h"
+ #include "pan_jm.h"
++
++#if defined(_WIN32)
++extern int __cdecl mali_drm_supports_render_pair(int fd);
++extern int __cdecl mali_drm_submit_render_pair(int fd, const struct drm_panfrost_submit *tiler,
++                                               uint64_t fragment);
++#endif
+ #include "pan_job.h"
++#include "pan_precomp.h"
+ #include "pan_trace.h"
+-#include "kmod/panfrost_kmod.h"
+ 
+-#if PAN_ARCH >= 6
+-#include "pan_precomp.h"
++#if defined(_WIN32) && PAN_ARCH == 9
++#include <xf86drm.h>
+ #endif
+ 
+ #if PAN_ARCH >= 10
+@@ -69,7 +75,7 @@ GENX(jm_init_batch)(struct panfrost_batch *batch)
+ 
+ static int
+ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+-             uint32_t reqs, uint32_t out_sync)
++             uint32_t reqs, uint32_t out_sync, uint64_t fragment)
+ {
+    struct panfrost_context *ctx = batch->ctx;
+    struct pipe_context *gallium = (struct pipe_context *)ctx;
+@@ -81,6 +87,10 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+    uint32_t *bo_handles;
+    int ret;
+ 
++#if !defined(_WIN32) || PAN_ARCH != 9
++   (void)fragment;
++#endif
++
+    /* If we trace, we always need a syncobj, so make one of our own if we
+     * weren't given one to use. Remember that we did so, so we can free it
+     * after we're done but preventing double-frees if we were given a
+@@ -94,8 +104,8 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+    submit.requirements = reqs;
+ 
+    if (ctx->in_sync_fd >= 0) {
+-      ret = pan_kmod_sync_import_file(dev->kmod.dev, ctx->in_sync_obj,
+-                                       ctx->in_sync_fd);
++      ret = drmSyncobjImportSyncFile(panfrost_device_fd(dev), ctx->in_sync_obj,
++                                     ctx->in_sync_fd);
+       assert(!ret);
+ 
+       in_syncs[submit.in_sync_count++] = ctx->in_sync_obj;
+@@ -106,22 +116,50 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+    if (submit.in_sync_count)
+       submit.in_syncs = (uintptr_t)in_syncs;
+ 
+-   bo_handles = calloc(panfrost_pool_num_bos(&batch->pool) +
+-                          panfrost_pool_num_bos(&batch->invisible_pool) +
+-                          batch->num_bos + 2,
+-                       sizeof(*bo_handles));
++#if defined(_WIN32)
++extern int __cdecl mali_drm_needs_cpu_dirty(void);
++#endif
++   struct panfrost_screen *screen = pan_screen(gallium->screen);
++#if defined(_WIN32)
++   bool include_global_pools = mali_drm_needs_cpu_dirty() != 0;
++#else
++   bool include_global_pools = true;
++#endif
++   unsigned screen_bin_cap = include_global_pools ? (panfrost_pool_num_bos(&screen->mempools.bin) + 4) : 0;
++   unsigned screen_desc_cap = include_global_pools ? (panfrost_pool_num_bos(&screen->mempools.desc) + 4) : 0;
++   unsigned ctx_shaders_cap = include_global_pools ? (panfrost_pool_num_bos(&ctx->shaders) + 4) : 0;
++   unsigned ctx_descs_cap = include_global_pools ? (panfrost_pool_num_bos(&ctx->descs) + 4) : 0;
++
++   uint32_t stack_bo_handles[128];
++   unsigned bo_handles_cap = panfrost_pool_num_bos(&batch->pool) +
++                             panfrost_pool_num_bos(&batch->invisible_pool) +
++                             screen_bin_cap + screen_desc_cap +
++                             ctx_shaders_cap + ctx_descs_cap +
++                             batch->num_bos + 4;
++   bo_handles = (bo_handles_cap <= ARRAY_SIZE(stack_bo_handles))
++                   ? stack_bo_handles
++                   : malloc(bo_handles_cap * sizeof(*bo_handles));
+    assert(bo_handles);
+ 
+    pan_bo_access *flags = util_dynarray_begin(&batch->bos);
+    unsigned end_bo = util_dynarray_num_elements(&batch->bos, pan_bo_access);
+ 
+-   for (int i = 0; i < end_bo; ++i) {
+-      if (!flags[i])
+-         continue;
++   if (batch->num_bos <= PAN_BATCH_INLINE_BOS) {
++      for (unsigned j = 0; j < batch->num_bos; ++j) {
++         unsigned h = batch->touched_bos[j];
++         assert(submit.bo_handle_count < batch->num_bos);
++         bo_handles[submit.bo_handle_count++] = h;
++         panfrost_context_report_bo_access(ctx, pan_lookup_bo(dev, h), flags[h]);
++      }
++   } else {
++      for (int i = 0; i < end_bo; ++i) {
++         if (!flags[i])
++            continue;
+ 
+-      assert(submit.bo_handle_count < batch->num_bos);
+-      bo_handles[submit.bo_handle_count++] = i;
+-      panfrost_context_report_bo_access(ctx, pan_lookup_bo(dev, i), flags[i]);
++         assert(submit.bo_handle_count < batch->num_bos);
++         bo_handles[submit.bo_handle_count++] = i;
++         panfrost_context_report_bo_access(ctx, pan_lookup_bo(dev, i), flags[i]);
++      }
+    }
+ 
+    panfrost_pool_get_bo_handles(&batch->pool,
+@@ -131,6 +169,24 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+                                 bo_handles + submit.bo_handle_count);
+    submit.bo_handle_count += panfrost_pool_num_bos(&batch->invisible_pool);
+ 
++   /* Include screen-level preload/blend/precomp shader and RSD pools plus
++    * all context shader/descriptor slabs only when non-coherent cache sync is
++    * active; WC aperture BOs are globally flushed by MemoryBarrier(). */
++   if (include_global_pools) {
++      submit.bo_handle_count += panfrost_pool_copy_bo_handles(
++         &screen->mempools.bin, bo_handles + submit.bo_handle_count,
++         screen_bin_cap);
++      submit.bo_handle_count += panfrost_pool_copy_bo_handles(
++         &screen->mempools.desc, bo_handles + submit.bo_handle_count,
++         screen_desc_cap);
++      submit.bo_handle_count += panfrost_pool_copy_bo_handles(
++         &ctx->shaders, bo_handles + submit.bo_handle_count,
++         ctx_shaders_cap);
++      submit.bo_handle_count += panfrost_pool_copy_bo_handles(
++         &ctx->descs, bo_handles + submit.bo_handle_count,
++         ctx_descs_cap);
++   }
++
+    /* Add the tiler heap to the list of accessed BOs if the batch has at
+     * least one tiler job. Tiler heap is written by tiler jobs and read
+     * by fragment jobs (the polygon list is coming from this heap).
+@@ -146,9 +202,15 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+    submit.bo_handles = (uint64_t)(uintptr_t)bo_handles;
+    if (ctx->is_noop)
+       ret = 0;
++#if defined(_WIN32) && PAN_ARCH == 9
++   else if (fragment)
++      ret = mali_drm_submit_render_pair(panfrost_device_fd(dev), &submit, fragment);
++#endif
+    else
+-      ret = panfrost_kmod_submit(dev->kmod.dev, &submit);
+-   free(bo_handles);
++      ret = pan_kmod_ioctl(panfrost_device_fd(dev), DRM_IOCTL_PANFROST_SUBMIT,
++                           &submit);
++   if (bo_handles != stack_bo_handles)
++      free(bo_handles);
+ 
+    if (ret)
+       return errno;
+@@ -156,7 +218,8 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+    /* Trace the job if we're doing that */
+    if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC)) {
+       /* Wait so we can get errors reported back */
+-      ret = pan_kmod_sync_wait(dev->kmod.dev, &out_sync, 1, INT64_MAX, 0, NULL);
++      ret = drmSyncobjWait(panfrost_device_fd(dev), &out_sync, 1, INT64_MAX,
++                           0, NULL);
+       if (ret)
+          return errno;
+ 
+@@ -201,9 +264,18 @@ GENX(jm_submit_batch)(struct panfrost_batch *batch)
+    if (has_tiler)
+       pthread_mutex_lock(&dev->submit_lock);
+ 
++#if defined(_WIN32) && PAN_ARCH == 9
++   if (has_tiler && has_frag && !(dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC | PAN_DBG_DUMP)) &&
++       mali_drm_supports_render_pair(panfrost_device_fd(dev))) {
++      ret = jm_submit_jc(batch, batch->jm.jobs.vtc_jc.first_job, reqs,
++                         out_sync, batch->jm.jobs.frag);
++      goto done;
++   }
++#endif
++
+    if (has_draws) {
+       ret = jm_submit_jc(batch, batch->jm.jobs.vtc_jc.first_job, reqs,
+-                         has_frag ? 0 : out_sync);
++                         has_frag ? 0 : out_sync, 0);
+ 
+       if (ret)
+          goto done;
+@@ -211,7 +283,7 @@ GENX(jm_submit_batch)(struct panfrost_batch *batch)
+ 
+    if (has_frag) {
+       ret = jm_submit_jc(batch, batch->jm.jobs.frag, reqs | PANFROST_JD_REQ_FS,
+-                         out_sync);
++                         out_sync, 0);
+       if (ret)
+          goto done;
+    }
+@@ -546,7 +618,7 @@ jm_emit_tiler_draw(struct mali_draw_packed *out, struct panfrost_batch *batch,
+          struct panfrost_resource *rsrc =
+             pan_resource(ctx->occlusion_query->rsrc);
+          cfg.occlusion = rsrc->plane.base;
+-         panfrost_batch_write_rsrc(ctx->batch[PANFROST_BATCH_RENDER], rsrc);
++         panfrost_batch_write_rsrc(ctx->batch, rsrc);
+       }
+ 
+ #if PAN_ARCH >= 9
+@@ -607,16 +679,13 @@ jm_emit_tiler_draw(struct mali_draw_packed *out, struct panfrost_batch *batch,
+           * target may be written if the fragment shader writes
+           * to it AND it actually exists. If the render target
+           * doesn't actually exist, the blend descriptor will be
+-          * OFF so it may be omitted from the mask (unless pixel
+-          * local storage is on).
++          * OFF so it may be omitted from the mask.
+           *
+           * Only set when there is a fragment shader, since
+           * otherwise no colour updates are possible.
+           */
+-         cfg.flags_1.render_target_mask = ctx->fb_rt_mask;
+-         if (!ctx->pipe_framebuffer.pls_enabled)
+-            cfg.flags_1.render_target_mask &=
+-               fs->info.outputs_written >> FRAG_RESULT_DATA0;
++         cfg.flags_1.render_target_mask =
++            (fs->info.outputs_written >> FRAG_RESULT_DATA0) & ctx->fb_rt_mask;
+ 
+          /* Also use per-sample shading if required by the shader
+           */
+@@ -1007,6 +1076,7 @@ GENX(jm_launch_draw)(struct panfrost_batch *batch,
+ #if PAN_ARCH == 9
+    assert(idvs && "Memory allocated IDVS required on Valhall");
+ 
++   memset(tiler.cpu, 0, pan_size(MALLOC_VERTEX_JOB));
+    jm_emit_malloc_vertex_job(batch, info, draw, secondary_shader, tiler.cpu);
+ 
+    pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, false,
+@@ -1054,6 +1124,7 @@ GENX(jm_launch_draw_fullscreen)(struct panfrost_batch *batch,
+       mesa_loge("jm_launch_draw failed");
+       return;
+    }
++   memset(job.cpu, 0, pan_size(FULLSCREEN_JOB));
+ 
+    dcd = pan_pool_alloc_desc(&batch->pool.base, DRAW);
+    if (!dcd.cpu) {
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index 7a35e96..7d28e41 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -21,9 +21,6 @@
+ #define foreach_batch(ctx, idx)                                                \
+    BITSET_FOREACH_SET(idx, ctx->batches.active, PAN_MAX_BATCHES)
+ 
+-#define foreach_render_batch(ctx, idx)                                         \
+-   BITSET_FOREACH_SET(idx, ctx->batches.active, PAN_MAX_RENDER_BATCHES)
+-
+ static unsigned
+ panfrost_batch_idx(struct panfrost_batch *batch)
+ {
+@@ -58,16 +55,24 @@ panfrost_batch_add_surface(struct panfrost_batch *batch,
+ 
+ static int
+ panfrost_batch_init(struct panfrost_context *ctx,
+-                    struct panfrost_batch *batch,
+-                    enum panfrost_batch_type type)
++                    const struct pipe_framebuffer_state *key,
++                    struct panfrost_batch *batch)
+ {
+    struct pipe_screen *pscreen = ctx->base.screen;
+    struct panfrost_screen *screen = pan_screen(pscreen);
+    struct panfrost_device *dev = &screen->dev;
+ 
+-   batch->type = type;
+    batch->ctx = ctx;
+-   batch->bos = UTIL_DYNARRAY_INIT;
++
++   batch->seqnum = ++ctx->batches.seqnum;
++
++   /* Keep batch->bos buffer allocated & pre-zeroed across batch reuses to
++    * avoid per-batch util_dynarray_grow_bytes_slow malloc/realloc/free churn. */
++
++   batch->minx = batch->miny = ~0;
++   batch->maxx = batch->maxy = 0;
++
++   util_copy_framebuffer_state(&batch->key, key);
+ 
+    /* Preallocate the main pool, since every batch has at least one job
+     * structure so it will be used */
+@@ -82,24 +87,14 @@ panfrost_batch_init(struct panfrost_context *ctx,
+                           PAN_BO_INVISIBLE, 65536, "Varyings", false, true))
+       return -1;
+ 
+-   if (type == PANFROST_BATCH_RENDER) {
+-      batch->seqnum = ++ctx->batches.seqnum;
+-      batch->minx = batch->miny = ~0;
+-      batch->maxx = batch->maxy = 0;
+-
+-      util_copy_framebuffer_state(&batch->key, &ctx->pipe_framebuffer);
++   for (unsigned i = 0; i < batch->key.nr_cbufs; ++i)
++      panfrost_batch_add_surface(batch, &batch->key.cbufs[i]);
+ 
+-      for (unsigned i = 0; i < batch->key.nr_cbufs; ++i)
+-         panfrost_batch_add_surface(batch, &batch->key.cbufs[i]);
+-
+-      panfrost_batch_add_surface(batch, &batch->key.zsbuf);
+-   }
++   panfrost_batch_add_surface(batch, &batch->key.zsbuf);
+ 
+    if (dev->arch >= 10)
+       u_trace_init(&batch->trace, &ctx->trace_context);
+ 
+-   BITSET_SET(ctx->batches.active, panfrost_batch_idx(batch));
+-
+    return screen->vtbl.init_batch(batch);
+ }
+ 
+@@ -110,8 +105,10 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
+    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+    struct panfrost_device *dev = pan_device(ctx->base.screen);
+ 
+-   if (ctx->batch[batch->type] == batch)
+-      ctx->batch[batch->type] = NULL;
++   assert(batch->seqnum);
++
++   if (ctx->batch == batch)
++      ctx->batch = NULL;
+ 
+    screen->vtbl.cleanup_batch(batch);
+ 
+@@ -120,32 +117,43 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
+    pan_bo_access *flags = util_dynarray_begin(&batch->bos);
+    unsigned end_bo = util_dynarray_num_elements(&batch->bos, pan_bo_access);
+ 
+-   for (int i = 0; i < end_bo; ++i) {
+-      if (!flags[i])
+-         continue;
+-
+-      struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+-      panfrost_bo_unreference(bo);
++   if (batch->num_bos <= PAN_BATCH_INLINE_BOS) {
++      for (unsigned j = 0; j < batch->num_bos; ++j) {
++         unsigned h = batch->touched_bos[j];
++         if (h < end_bo)
++            flags[h] = 0;
++         struct panfrost_bo *bo = pan_lookup_bo(dev, h);
++         panfrost_bo_unreference(bo);
++      }
++   } else {
++      for (int i = 0; i < end_bo; ++i) {
++         if (!flags[i])
++            continue;
++         flags[i] = 0;
++         struct panfrost_bo *bo = pan_lookup_bo(dev, i);
++         panfrost_bo_unreference(bo);
++      }
+    }
+ 
+    /* There is no more writer for anything we wrote */
+-   hash_table_foreach(ctx->writers, ent) {
+-      if (ent->data == batch)
+-         _mesa_hash_table_remove(ctx->writers, ent);
++   if (ctx->writers && ctx->writers->entries) {
++      hash_table_foreach(ctx->writers, ent) {
++         if (ent->data == batch)
++            _mesa_hash_table_remove(ctx->writers, ent);
++      }
+    }
+ 
+    panfrost_pool_cleanup(&batch->pool);
+    panfrost_pool_cleanup(&batch->invisible_pool);
+ 
+-   if (batch->type == PANFROST_BATCH_RENDER)
+-      util_unreference_framebuffer_state(&batch->key);
+-
+-   util_dynarray_fini(&batch->bos);
++   util_unreference_framebuffer_state(&batch->key);
+ 
+    if (dev->arch >= 10)
+       u_trace_fini(&batch->trace);
+ 
++   struct util_dynarray saved_bos = batch->bos;
+    memset(batch, 0, sizeof(*batch));
++   batch->bos = saved_bos;
+    BITSET_CLEAR(ctx->batches.active, batch_idx);
+ }
+ 
+@@ -153,14 +161,14 @@ static void panfrost_batch_submit(struct panfrost_context *ctx,
+                                   struct panfrost_batch *batch);
+ 
+ static struct panfrost_batch *
+-find_best_render_batch(struct panfrost_context *ctx)
++panfrost_get_batch(struct panfrost_context *ctx,
++                   const struct pipe_framebuffer_state *key)
+ {
+    struct panfrost_batch *batch = NULL;
+ 
+-   for (unsigned i = 0; i < PAN_MAX_RENDER_BATCHES; i++) {
++   for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+       if (ctx->batches.slots[i].seqnum &&
+-          util_framebuffer_state_equal(&ctx->batches.slots[i].key,
+-                                       &ctx->pipe_framebuffer)) {
++          util_framebuffer_state_equal(&ctx->batches.slots[i].key, key)) {
+          /* We found a match, increase the seqnum for the LRU
+           * eviction logic.
+           */
+@@ -180,7 +188,7 @@ find_best_render_batch(struct panfrost_context *ctx)
+       panfrost_batch_submit(ctx, batch);
+    }
+ 
+-   if (panfrost_batch_init(ctx, batch, PANFROST_BATCH_RENDER)) {
++   if (panfrost_batch_init(ctx, key, batch)) {
+       mesa_loge("panfrost_batch_init failed");
+       panfrost_batch_cleanup(ctx, batch);
+       /* prevent this batch from being reused without initializing */
+@@ -188,45 +196,46 @@ find_best_render_batch(struct panfrost_context *ctx)
+       return NULL;
+    }
+ 
++   unsigned batch_idx = panfrost_batch_idx(batch);
++   BITSET_SET(ctx->batches.active, batch_idx);
++
+    return batch;
+ }
+ 
+ /* Get the job corresponding to the FBO we're currently rendering into */
+ 
+ struct panfrost_batch *
+-panfrost_get_render_batch(struct panfrost_context *ctx)
++panfrost_get_batch_for_fbo(struct panfrost_context *ctx)
+ {
+-   struct panfrost_batch *batch;
+-
+    /* If we already began rendering, use that */
+-   batch = ctx->batch[PANFROST_BATCH_RENDER];
+-   if (batch) {
+-      assert(util_framebuffer_state_equal(&batch->key,
++
++   if (ctx->batch) {
++      assert(util_framebuffer_state_equal(&ctx->batch->key,
+                                           &ctx->pipe_framebuffer));
+-      return batch;
++      return ctx->batch;
+    }
+ 
+    /* If not, look up the job */
+-   batch = find_best_render_batch(ctx);
++   struct panfrost_batch *batch =
++      panfrost_get_batch(ctx, &ctx->pipe_framebuffer);
+    if (!batch)
+       return NULL;
+ 
+-   /* Make the batch current. */
+-   ctx->batch[PANFROST_BATCH_RENDER] = batch;
++   /* Set this job as the current FBO job. Will be reset when updating the
++    * FB state and when submitting or releasing a job.
++    */
++   ctx->batch = batch;
+    panfrost_dirty_state_all(ctx);
+    return batch;
+ }
+ 
+ struct panfrost_batch *
+-panfrost_get_fresh_render_batch(struct panfrost_context *ctx,
+-                                const char *reason)
++panfrost_get_fresh_batch_for_fbo(struct panfrost_context *ctx,
++                                 const char *reason)
+ {
+    struct panfrost_batch *batch;
+ 
+-   batch = find_best_render_batch(ctx);
+-   if (!batch)
+-      return NULL;
+-
++   batch = panfrost_get_batch(ctx, &ctx->pipe_framebuffer);
+    panfrost_dirty_state_all(ctx);
+ 
+    /* We only need to submit and get a fresh batch if there is no
+@@ -235,36 +244,10 @@ panfrost_get_fresh_render_batch(struct panfrost_context *ctx,
+    if (batch->draw_count + batch->compute_count > 0) {
+       perf_debug(ctx, "Flushing the current FBO due to: %s", reason);
+       panfrost_batch_submit(ctx, batch);
+-      batch = find_best_render_batch(ctx);
+-      if (!batch)
+-         return NULL;
+-   }
+-
+-   ctx->batch[PANFROST_BATCH_RENDER] = batch;
+-   return batch;
+-}
+-
+-struct panfrost_batch *
+-panfrost_get_compute_batch(struct panfrost_context *ctx)
+-{
+-   struct panfrost_batch *batch;
+-
+-   /* Use current batch if set. */
+-   batch = ctx->batch[PANFROST_BATCH_COMPUTE];
+-   if (batch)
+-      return batch;
+-
+-   /* Otherwise, initialize the batch reserved for compute jobs. */
+-   batch = &ctx->batches.slots[PAN_COMPUTE_BATCH_SLOT];
+-   if (panfrost_batch_init(ctx, batch, PANFROST_BATCH_COMPUTE)) {
+-      mesa_loge("panfrost_batch_init failed");
+-      panfrost_batch_cleanup(ctx, batch);
+-      return NULL;
++      batch = panfrost_get_batch(ctx, &ctx->pipe_framebuffer);
+    }
+ 
+-   /* Make the batch current. */
+-   ctx->batch[PANFROST_BATCH_COMPUTE] = batch;
+-   panfrost_dirty_state_all(ctx);
++   ctx->batch = batch;
+    return batch;
+ }
+ 
+@@ -350,11 +333,13 @@ panfrost_batch_add_bo_old(struct panfrost_batch *batch, struct panfrost_bo *bo,
+    if (!bo)
+       return;
+ 
+-   pan_bo_access *entry =
+-      panfrost_batch_get_bo_access(batch, panfrost_bo_handle(bo));
++   unsigned handle = panfrost_bo_handle(bo);
++   pan_bo_access *entry = panfrost_batch_get_bo_access(batch, handle);
+    pan_bo_access old_flags = *entry;
+ 
+    if (!old_flags) {
++      if (batch->num_bos < PAN_BATCH_INLINE_BOS)
++         batch->touched_bos[batch->num_bos] = handle;
+       batch->num_bos++;
+       panfrost_bo_reference(bo);
+    }
+@@ -722,6 +707,10 @@ panfrost_batch_submit(struct panfrost_context *ctx,
+    bool has_frag = panfrost_has_fragment_job(batch);
+    int ret;
+ 
++#ifdef _WIN32
++   if (ctx->jm_submit_failed)
++      goto out;
++#endif
+    /* Nothing to do! */
+    if (!has_frag && batch->compute_count == 0 && !batch->has_time_query)
+       goto out;
+@@ -756,8 +745,13 @@ panfrost_batch_submit(struct panfrost_context *ctx,
+    panfrost_emit_tile_map(batch, &fb);
+ 
+    ret = screen->vtbl.submit_batch(batch, &fb);
+-   if (ret)
++   if (ret) {
++#ifdef _WIN32
++      if (pan_device(pscreen)->arch < 10)
++         ctx->jm_submit_failed = true;
++#endif
+       mesa_loge("panfrost_batch_submit failed: %d\n", ret);
++   }
+ 
+    if (pan_device(ctx->base.screen)->arch >= 10)
+       u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
+@@ -783,18 +777,6 @@ out:
+    panfrost_batch_cleanup(ctx, batch);
+ }
+ 
+-void
+-panfrost_flush_batch(struct panfrost_batch *batch, const char *reason)
+-{
+-   assert(reason);
+-   PAN_TRACE_SCOPE(PAN_TRACE_GL_JOB, "%s reason=\"%s\"", __func__, reason);
+-
+-   struct panfrost_context *ctx = batch->ctx;
+-
+-   perf_debug(ctx, "Flushing batch due to: %s", reason);
+-   panfrost_batch_submit(ctx, batch);
+-}
+-
+ /* Submit all batches */
+ 
+ void
+@@ -804,17 +786,13 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+    PAN_TRACE_SCOPE(PAN_TRACE_GL_JOB, "%s reason=\"%s\"", __func__, reason);
+    perf_debug(ctx, "Flushing everything due to: %s", reason);
+ 
+-   struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+-   if (batch)
+-      panfrost_batch_submit(ctx, batch);
+-
+-   batch = panfrost_get_render_batch(ctx);
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+    if (!batch)
+       return;
+ 
+    panfrost_batch_submit(ctx, batch);
+ 
+-   for (unsigned i = 0; i < PAN_MAX_RENDER_BATCHES; i++) {
++   for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+       if (ctx->batches.slots[i].seqnum)
+          panfrost_batch_submit(ctx, &ctx->batches.slots[i]);
+    }
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index 787a5c2..a6bbfb2 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -17,6 +17,8 @@
+ #include "pan_resource.h"
+ #include "util/perf/u_trace.h"
+ 
++#define PAN_MAX_BATCHES 32
++
+ /* BO is being read/written by the GPU */
+ #define PAN_BO_ACCESS_READ  BITFIELD_BIT(0)
+ #define PAN_BO_ACCESS_WRITE BITFIELD_BIT(1)
+@@ -29,23 +31,10 @@
+ 
+ typedef uint8_t pan_bo_access;
+ 
+-/* Type of batches. */
+-enum panfrost_batch_type {
+-   /* A render batch is for tiling and vertex shading. It's tightly linked to
+-    * a framebuffer state. Fragment jobs are implicitly queued at submit. It
+-    * accepts state storage jobs too. */
+-   PANFROST_BATCH_RENDER = 0,
+-
+-   /* A compute batch is for compute kernel jobs. It accepts state storage
+-    * jobs too. */
+-   PANFROST_BATCH_COMPUTE,
+-
+-   PANFROST_BATCH_TYPE_COUNT,
+-};
++/* A panfrost_batch corresponds to a bound FBO we're rendering to,
++ * collecting over multiple draws. */
+ 
+ struct panfrost_batch {
+-   enum panfrost_batch_type type;
+-
+    struct panfrost_context *ctx;
+    struct pipe_framebuffer_state key;
+ 
+@@ -92,6 +81,8 @@ struct panfrost_batch {
+    /* BOs referenced not in the pool */
+    unsigned num_bos;
+    struct util_dynarray bos;
++#define PAN_BATCH_INLINE_BOS 64
++   uint32_t touched_bos[PAN_BATCH_INLINE_BOS];
+ 
+    /* Pool owned by this batch (released when the batch is released) used for
+     * temporary descriptors */
+@@ -184,9 +175,9 @@ struct panfrost_batch {
+    /** This one is always on the batch */
+    enum u_tristate line_smoothing;
+ 
+-   /* Number of effective draws in the batch. Draws with rasterization
+-    * disabled don't count as effective draws. It's basically the number of
+-    * tiling jobs present in the batch.
++   /* Number of effective draws in the batch. Draws with rasterization disabled
++    * don't count as effective draws. It's basically the number of IDVS or
++    * <vertex,tiler> jobs present in the batch.
+     */
+    uint32_t draw_count;
+ 
+@@ -211,12 +202,11 @@ struct panfrost_batch {
+ 
+ /* Functions for managing the above */
+ 
+-struct panfrost_batch *panfrost_get_render_batch(struct panfrost_context *ctx);
+-
+-struct panfrost_batch *panfrost_get_fresh_render_batch(struct panfrost_context *ctx,
+-                                                       const char *reason);
++struct panfrost_batch *panfrost_get_batch_for_fbo(struct panfrost_context *ctx);
+ 
+-struct panfrost_batch *panfrost_get_compute_batch(struct panfrost_context *ctx);
++struct panfrost_batch *
++panfrost_get_fresh_batch_for_fbo(struct panfrost_context *ctx,
++                                 const char *reason);
+ 
+ void panfrost_batch_add_bo(struct panfrost_batch *batch, struct panfrost_bo *bo);
+ 
+@@ -240,8 +230,6 @@ struct panfrost_bo *panfrost_batch_create_bo(struct panfrost_batch *batch,
+                                              mesa_shader_stage stage,
+                                              const char *label);
+ 
+-void panfrost_flush_batch(struct panfrost_batch *batch, const char *reason);
+-
+ void panfrost_flush_all_batches(struct panfrost_context *ctx,
+                                 const char *reason);
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_mempool.c b/src/gallium/drivers/panfrost/pan_mempool.c
+index fbdd1bb..a8e5efa 100644
+--- a/src/gallium/drivers/panfrost/pan_mempool.c
++++ b/src/gallium/drivers/panfrost/pan_mempool.c
+@@ -11,6 +11,9 @@
+ #include "pan_device.h"
+ #include "pan_mempool.h"
+ #include "pan_trace.h"
++#include "util/simple_mtx.h"
++
++static simple_mtx_t g_pan_pool_lock = SIMPLE_MTX_INITIALIZER;
+ 
+ /* Knockoff u_upload_mgr. Uploads wherever we left off, allocating new entries
+  * when needed.
+@@ -96,11 +99,35 @@ panfrost_pool_cleanup(struct panfrost_pool *pool)
+    util_dynarray_fini(&pool->bos);
+ }
+ 
++unsigned
++panfrost_pool_copy_bo_handles(struct panfrost_pool *pool, uint32_t *handles,
++                              unsigned max_handles)
++{
++   assert(pool->owned && "pool does not track BOs in unowned mode");
++
++   if (pool->lock_required)
++      simple_mtx_lock(&g_pan_pool_lock);
++   unsigned idx = 0;
++   util_dynarray_foreach(&pool->bos, struct panfrost_bo *, bo) {
++      if (idx >= max_handles)
++         break;
++      uint32_t handle = panfrost_bo_handle(*bo);
++
++      assert(handle > 0);
++      handles[idx++] = handle;
++   }
++   if (pool->lock_required)
++      simple_mtx_unlock(&g_pan_pool_lock);
++   return idx;
++}
++
+ void
+ panfrost_pool_get_bo_handles(struct panfrost_pool *pool, uint32_t *handles)
+ {
+    assert(pool->owned && "pool does not track BOs in unowned mode");
+ 
++   if (pool->lock_required)
++      simple_mtx_lock(&g_pan_pool_lock);
+    unsigned idx = 0;
+    util_dynarray_foreach(&pool->bos, struct panfrost_bo *, bo) {
+       uint32_t handle = panfrost_bo_handle(*bo);
+@@ -108,6 +135,8 @@ panfrost_pool_get_bo_handles(struct panfrost_pool *pool, uint32_t *handles)
+       assert(handle > 0);
+       handles[idx++] = handle;
+    }
++   if (pool->lock_required)
++      simple_mtx_unlock(&g_pan_pool_lock);
+ }
+ 
+ #define PAN_GUARD_SIZE 4096
+@@ -120,6 +149,10 @@ panfrost_pool_alloc_aligned(struct panfrost_pool *pool, size_t sz,
+ 
+    assert(alignment == util_next_power_of_two(alignment));
+ 
++   const bool lock = pool->lock_required;
++   if (lock)
++      simple_mtx_lock(&g_pan_pool_lock);
++
+    /* Find or create a suitable BO */
+    struct panfrost_bo *bo = pool->transient_bo;
+    unsigned offset = ALIGN_POT(pool->transient_offset, alignment);
+@@ -128,16 +161,22 @@ panfrost_pool_alloc_aligned(struct panfrost_pool *pool, size_t sz,
+    if (unlikely(pool->dev->debug & PAN_DBG_OVERFLOW) &&
+        !(pool->create_flags & PAN_BO_INVISIBLE)) {
+       uint64_t page_size = 0;
+-      if (!os_get_page_size(&page_size))
++      if (!os_get_page_size(&page_size)) {
++         if (lock)
++            simple_mtx_unlock(&g_pan_pool_lock);
+          return (struct pan_ptr){0};
++      }
+ 
+       assert(util_is_power_of_two_nonzero(page_size));
+       size_t aligned = ALIGN_POT(sz, page_size);
+       size_t bo_size = aligned + PAN_GUARD_SIZE;
+ 
+       bo = panfrost_pool_alloc_backing(pool, bo_size);
+-      if (!bo)
++      if (!bo) {
++         if (lock)
++            simple_mtx_unlock(&g_pan_pool_lock);
+          return (struct pan_ptr){0};
++      }
+ 
+       memset(bo->ptr.cpu, 0xbb, bo_size);
+ 
+@@ -156,19 +195,28 @@ panfrost_pool_alloc_aligned(struct panfrost_pool *pool, size_t sz,
+    if (unlikely(bo == NULL || (offset + sz) >= pool->base.slab_size)) {
+       bo = panfrost_pool_alloc_backing(
+          pool, ALIGN_POT(MAX2(pool->base.slab_size, sz), 4096));
+-      if (!bo)
++      if (!bo) {
++         if (lock)
++            simple_mtx_unlock(&g_pan_pool_lock);
+          return (struct pan_ptr){0};
++      }
+ 
+       offset = 0;
+    }
+ 
+    pool->transient_offset = offset + sz;
+ 
++   if (bo->ptr.cpu && sz)
++      panfrost_bo_mark_cpu_dirty_range(bo, offset, sz);
++
+    struct pan_ptr ret = {
+       .cpu = bo->ptr.cpu + offset,
+       .gpu = bo->ptr.gpu + offset,
+    };
++   if (lock)
++      simple_mtx_unlock(&g_pan_pool_lock);
+ 
++#ifndef _WIN32
+    struct panfrost_device *dev = bo->dev;
+ 
+    /* The first 32MB are reserved, so pick a dumb address from there. */
+@@ -178,6 +226,8 @@ panfrost_pool_alloc_aligned(struct panfrost_pool *pool, size_t sz,
+          0x1a7af00ull & ~((uint64_t)util_next_power_of_two(alignment) - 1);
+    }
+ 
++#endif
++
+    return ret;
+ }
+ PAN_POOL_ALLOCATOR(struct panfrost_pool, panfrost_pool_alloc_aligned)
+diff --git a/src/gallium/drivers/panfrost/pan_mempool.h b/src/gallium/drivers/panfrost/pan_mempool.h
+index 34b4e56..ca75e6d 100644
+--- a/src/gallium/drivers/panfrost/pan_mempool.h
++++ b/src/gallium/drivers/panfrost/pan_mempool.h
+@@ -37,6 +37,10 @@ struct panfrost_pool {
+    /* Mode of the pool. BO management is in the pool for owned mode, but
+     * the consumed for unowned mode. */
+    bool owned;
++
++   /* Only screen-wide shared pools (bin/desc) require cross-context locking;
++    * per-batch and per-context pools are single-threaded. */
++   bool lock_required;
+ };
+ 
+ static inline struct panfrost_pool *
+@@ -87,4 +91,8 @@ panfrost_pool_num_bos(struct panfrost_pool *pool)
+ void panfrost_pool_get_bo_handles(struct panfrost_pool *pool,
+                                   uint32_t *handles);
+ 
++unsigned panfrost_pool_copy_bo_handles(struct panfrost_pool *pool,
++                                       uint32_t *handles,
++                                       unsigned max_handles);
++
+ #endif
+diff --git a/src/gallium/drivers/panfrost/pan_mod_conv_cso.h b/src/gallium/drivers/panfrost/pan_mod_conv_cso.h
+index 7a69f4e..e338cd0 100644
+--- a/src/gallium/drivers/panfrost/pan_mod_conv_cso.h
++++ b/src/gallium/drivers/panfrost/pan_mod_conv_cso.h
+@@ -6,6 +6,7 @@
+ #ifndef __PAN_MOD_CONV_CSO_H__
+ #define __PAN_MOD_CONV_CSO_H__
+ 
++#include <pthread.h>
+ #include "util/hash_table.h"
+ 
+ #include "panfrost/compiler/pan_compiler.h"
+diff --git a/src/gallium/drivers/panfrost/pan_public.h b/src/gallium/drivers/panfrost/pan_public.h
+index 3d2f032..d4399c6 100644
+--- a/src/gallium/drivers/panfrost/pan_public.h
++++ b/src/gallium/drivers/panfrost/pan_public.h
+@@ -18,6 +18,22 @@ struct pipe_screen *
+ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
+                        struct renderonly *ro);
+ 
++#ifdef _WIN32
++#include <stdbool.h>
++#include <stdint.h>
++struct pipe_context;
++struct pipe_resource;
++struct pipe_blit_info;
++struct pipe_resource *
++panfrost_resource_from_runtime(struct pipe_screen *screen,
++                               const struct pipe_resource *templat,
++                               uint64_t address, uint64_t bytes, uint32_t pitch);
++bool
++panfrost_blitter_blit_rotated(struct pipe_context *pipe,
++                              const struct pipe_blit_info *info,
++                              unsigned quarter_turns);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index bc3f251..d4bd5cc 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -27,7 +27,9 @@
+ #include "decode.h"
+ #include "pan_afbc.h"
+ #include "pan_afrc.h"
++#include "pan_public.h"
+ #include "pan_blitter.h"
++#include "util/u_string.h"
+ #include "pan_bo.h"
+ #include "pan_context.h"
+ #include "pan_resource.h"
+@@ -218,6 +220,7 @@ panfrost_resource_destroy(struct pipe_screen *screen, struct pipe_resource *pt)
+    free(rsrc);
+ }
+ 
++#ifndef _WIN32
+ static int
+ panfrost_resource_import_bo(struct panfrost_resource *rsc,
+                             struct panfrost_device *dev, int fd)
+@@ -236,6 +239,8 @@ panfrost_resource_import_bo(struct panfrost_resource *rsc,
+    return 0;
+ }
+ 
++#endif
++
+ static const char *
+ panfrost_resource_type_str(struct panfrost_resource *rsrc)
+ {
+@@ -281,6 +286,7 @@ panfrost_resource_new_label(struct panfrost_resource *rsrc,
+    return new_label;
+ }
+ 
++#ifndef _WIN32
+ static bool
+ strict_import(struct panfrost_device *dev, uint64_t mod,
+               enum pipe_format format)
+@@ -399,6 +405,65 @@ panfrost_resource_from_handle(struct pipe_screen *pscreen,
+    return prsc;
+ }
+ 
++#endif
++
++#ifdef _WIN32
++struct pipe_resource *
++panfrost_resource_from_runtime(struct pipe_screen *screen,
++                                const struct pipe_resource *templat,
++                                uint64_t address, uint64_t bytes, uint32_t pitch)
++{
++   if (!templat->width0 || !templat->height0 || templat->width0 > UINT16_MAX ||
++       pitch < templat->width0 * 4u ||
++       (templat->format != PIPE_FORMAT_B8G8R8A8_UNORM &&
++        templat->format != PIPE_FORMAT_B8G8R8X8_UNORM &&
++        templat->format != PIPE_FORMAT_R8G8B8A8_UNORM) ||
++       templat->target != PIPE_TEXTURE_2D || templat->depth0 != 1 ||
++       templat->array_size != 1 || templat->nr_samples != 1 || templat->last_level ||
++       !(templat->bind & PIPE_BIND_SHARED))
++      return NULL;
++
++   struct panfrost_resource *resource = CALLOC_STRUCT(panfrost_resource);
++   if (!resource)
++      return NULL;
++   struct pipe_resource *base = &resource->base;
++   *base = *templat;
++   pipe_reference_init(&base->reference, 1);
++   util_range_init(&resource->valid_buffer_range);
++   base->screen = screen;
++   resource->modifier = DRM_FORMAT_MOD_LINEAR;
++   struct pan_image_layout_constraints layout = {
++      .wsi_row_pitch_B = pitch,
++      .strict = true,
++   };
++   struct pan_image_props props = {
++      .modifier = DRM_FORMAT_MOD_LINEAR,
++      .format = templat->format,
++      .dim = MALI_TEXTURE_DIMENSION_2D,
++      .extent_px = {.width = templat->width0, .height = templat->height0, .depth = 1},
++      .array_size = 1,
++      .nr_samples = 1,
++      .nr_slices = 1,
++   };
++   if (!panfrost_resource_init_image(screen, resource, &props, 0, &layout) ||
++       resource->plane.layout.data_size_B > bytes) {
++      panfrost_resource_destroy(screen, base);
++      return NULL;
++   }
++   resource->bo = panfrost_bo_adopt_runtime(pan_device(screen), address, bytes);
++   if (!resource->bo) {
++      panfrost_resource_destroy(screen, base);
++      return NULL;
++   }
++   resource->plane.base = resource->bo->ptr.gpu;
++   resource->modifier_constant = true;
++   BITSET_SET(resource->valid.data, 0);
++   panfrost_resource_set_damage_region(screen, base, 0, NULL);
++   return base;
++}
++#endif
++
++
+ static void
+ panfrost_set_resource_label(UNUSED struct pipe_screen *pscreen,
+                             struct pipe_resource *presource,
+@@ -422,6 +487,7 @@ panfrost_set_resource_label(UNUSED struct pipe_screen *pscreen,
+    free(old_label);
+ }
+ 
++#ifndef _WIN32
+ static bool
+ panfrost_resource_get_handle(struct pipe_screen *pscreen,
+                              struct pipe_context *ctx, struct pipe_resource *pt,
+@@ -481,6 +547,8 @@ panfrost_resource_get_handle(struct pipe_screen *pscreen,
+    return true;
+ }
+ 
++#endif
++
+ static bool
+ panfrost_resource_get_param(struct pipe_screen *pscreen,
+                             struct pipe_context *pctx,
+@@ -898,6 +966,7 @@ panfrost_resource_init_afbc_headers(struct panfrost_resource *pres)
+          }
+       }
+    }
++   panfrost_bo_mark_cpu_dirty(pres->bo);
+    return 0;
+ }
+ 
+@@ -1053,6 +1122,7 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
+ 
+    panfrost_resource_setup(screen, so, modifier, template->format, plane_idx);
+ 
++#ifndef _WIN32
+    if (dev->ro && (template->bind & PIPE_BIND_SCANOUT)) {
+       struct winsys_handle handle;
+ 
+@@ -1112,7 +1182,9 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
+       }
+ 
+       so->plane.base = so->bo->ptr.gpu;
+-   } else {
++   } else
++#endif
++   {
+       /* We create a BO immediately but don't bother mapping, since we don't
+        * care to map e.g. FBOs which the CPU probably won't touch */
+       uint32_t flags = PAN_BO_DELAY_MMAP;
+@@ -1289,6 +1361,8 @@ pan_alloc_staging(struct panfrost_context *ctx, struct panfrost_resource *rsc,
+    }
+    tmpl.last_level = 0;
+    tmpl.bind |= PIPE_BIND_LINEAR;
++   if (!util_format_is_depth_or_stencil(tmpl.format))
++      tmpl.bind |= PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+    tmpl.bind &= ~PAN_BIND_SHARED_MASK;
+    tmpl.compression_rate = PIPE_COMPRESSION_FIXED_RATE_NONE;
+ 
+@@ -1560,9 +1634,10 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+    int bytes_per_block = util_format_get_blocksize(format);
+    struct panfrost_bo *bo = rsrc->bo;
+ 
+-   /* Can't map tiled/compressed directly */
++   /* Can't map tiled/compressed/invisible directly */
+    if ((usage & PIPE_MAP_DIRECTLY) &&
+-       rsrc->modifier != DRM_FORMAT_MOD_LINEAR)
++       (rsrc->modifier != DRM_FORMAT_MOD_LINEAR ||
++        (bo->flags & PAN_BO_INVISIBLE)))
+       return NULL;
+ 
+    struct panfrost_transfer *transfer = rzalloc(pctx, struct panfrost_transfer);
+@@ -1576,12 +1651,19 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+    if (usage & PIPE_MAP_WRITE)
+       rsrc->constant_stencil = false;
+ 
+-   /* We don't have s/w routines for AFBC/AFRC, so use a staging texture */
++   /* We don't have s/w routines for AFBC/AFRC, and adopted runtime BOs
++    * (PAN_BO_INVISIBLE) have no CPU mapping, so use a staging texture. */
+    if (drm_is_afbc(rsrc->modifier) ||
+-       drm_is_afrc(rsrc->modifier)) {
++       drm_is_afrc(rsrc->modifier) ||
++       ((bo->flags & PAN_BO_INVISIBLE) && resource->target != PIPE_BUFFER)) {
+       struct panfrost_resource *staging =
+          pan_alloc_staging(ctx, rsrc, level, box);
+-      assert(staging);
++      if (!staging) {
++         pipe_resource_reference(&transfer->base.resource, NULL);
++         ralloc_free(transfer);
++         *out_transfer = NULL;
++         return NULL;
++      }
+ 
+       /* Staging resources have one LOD: level 0. Query the strides
+        * on this LOD.
+@@ -1611,8 +1693,16 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+          panfrost_resource_wait(staging, ctx, INT64_MAX, false);
+       }
+ 
+-      if (panfrost_bo_mmap(staging->bo))
++      if (panfrost_bo_mmap(staging->bo)) {
++         pipe_resource_reference(&transfer->staging.rsrc, NULL);
++         pipe_resource_reference(&transfer->base.resource, NULL);
++         ralloc_free(transfer);
++         *out_transfer = NULL;
+          return NULL;
++      }
++
++      if (usage & PIPE_MAP_WRITE)
++         panfrost_bo_mark_cpu_dirty(staging->bo);
+ 
+       return staging->bo->ptr.cpu;
+    }
+@@ -1647,6 +1737,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+    bool copy_resource = false;
+ 
+    if (!(usage & PIPE_MAP_UNSYNCHRONIZED) &&
++       !(usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) &&
+        !(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
+        (usage & PIPE_MAP_WRITE) && panfrost_any_batch_reads_rsrc(ctx, rsrc)) {
+       /* When a resource to be modified is already being used by a
+@@ -1658,7 +1749,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+       panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+ 
+       create_new_bo = true;
+-      copy_resource = !(usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
++      copy_resource = true;
+    }
+ 
+    /* Shadowing with separate stencil may require additional accounting.
+@@ -1698,6 +1789,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+          if (newbo) {
+             if (copy_resource) {
+                memcpy(newbo->ptr.cpu, rsrc->bo->ptr.cpu, panfrost_bo_size(bo));
++               panfrost_bo_mark_cpu_dirty(newbo);
+             }
+ 
+             /* Swap the pointers, dropping a reference to
+@@ -1732,6 +1824,10 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+          panfrost_flush_writer(ctx, rsrc, "Synchronized read");
+          panfrost_resource_wait(rsrc, ctx, INT64_MAX, false);
+       }
++   } else if (usage & PIPE_MAP_READ) {
++      /* Even on unsynchronized CPU reads, ensure non-coherent GPU writes are
++       * invalidated out of the CPU cache before reading. */
++      panfrost_bo_wait(bo, 0, false);
+    }
+ 
+    /* For access to compressed textures, we want the (x, y, w, h)
+@@ -1781,6 +1877,10 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+          pan_minmax_cache_invalidate(
+             rsrc->index_cache, util_format_get_blocksize(rsrc->base.format),
+             transfer->base.box.x, transfer->base.box.width);
++         /* Defer non-persistent CPU dirty marking to unmap/flush_region so we
++          * don't double-flush the whole BO if a batch flushes mid-map. */
++         if (usage & PIPE_MAP_PERSISTENT)
++            panfrost_bo_mark_cpu_dirty(bo);
+       }
+ 
+       return bo->ptr.cpu + rsrc->plane.layout.slices[level].offset_B +
+@@ -2033,20 +2133,13 @@ pan_resource_afbcp_get_payload_sizes(struct panfrost_context *ctx,
+    if (!pan_screen(ctx->base.screen)->afbcp_gpu_payload_sizes)
+       return true;
+ 
+-   struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+-   if (!batch) {
+-      mesa_loge("pan_resource_afbcp_get_payload_sizes: failed to get a "
+-                "compute batch");
+-      return false;
+-   }
+-
+    prsrc->afbcp->skip_access_updates = true;
+ 
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+    for (unsigned level = 0; level <= last_level; ++level)
+       screen->vtbl.afbc_size(batch, prsrc, prsrc->afbcp->layout_bo,
+                              prsrc->afbcp->layout_offsets[level], level);
+ 
+-   panfrost_flush_batch(batch, "AFBC-P payload sizes compute job");
+    prsrc->afbcp->skip_access_updates = false;
+ 
+    return true;
+@@ -2189,21 +2282,15 @@ pan_resource_afbcp_pack(struct panfrost_context *ctx,
+       return false;
+    }
+ 
+-   struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+-   if (!batch) {
+-      mesa_loge("pan_resource_afbcp_pack: failed to get a compute batch");
+-      return false;
+-   }
+-
+    prsrc->afbcp->skip_access_updates = true;
+ 
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+    for (unsigned level = 0; level <= last_level; ++level)
+       screen->vtbl.afbc_pack(batch, prsrc, prsrc->afbcp->packed_bo,
+                              &prsrc->afbcp->plane.layout.slices[level],
+                              prsrc->afbcp->layout_bo,
+                              prsrc->afbcp->layout_offsets[level], level);
+ 
+-   panfrost_flush_batch(batch, "AFBC-P packing compute job");
+    prsrc->afbcp->skip_access_updates = false;
+ 
+    return true;
+@@ -2315,6 +2402,54 @@ pan_resource_afbcp_update(struct panfrost_context *ctx,
+    pan_resource_afbcp_stop(prsrc);
+ }
+ 
++static void
++panfrost_mark_transfer_dirty(struct panfrost_resource *rsrc,
++                             const struct pipe_transfer *transfer,
++                             const struct pipe_box *sub_box)
++{
++   if (!rsrc || !rsrc->bo)
++      return;
++
++   if (rsrc->base.target == PIPE_BUFFER) {
++      uint64_t off = (uint64_t)transfer->box.x + (sub_box ? (uint64_t)sub_box->x : 0ULL);
++      uint64_t len = sub_box ? (uint64_t)sub_box->width : (uint64_t)transfer->box.width;
++      if (len > 0)
++         panfrost_bo_mark_cpu_dirty_range(rsrc->bo, off, len);
++      return;
++   }
++
++   if (rsrc->modifier == DRM_FORMAT_MOD_LINEAR) {
++      struct pipe_box eff = transfer->box;
++      if (sub_box) {
++         eff.x += sub_box->x;
++         eff.y += sub_box->y;
++         eff.z += sub_box->z;
++         eff.width = sub_box->width;
++         eff.height = sub_box->height;
++         eff.depth = sub_box->depth;
++      }
++      struct pipe_box blocks;
++      u_box_pixels_to_blocks(&blocks, &eff, rsrc->base.format);
++      uint64_t slice_off = rsrc->plane.layout.slices[transfer->level].offset_B;
++      uint64_t row_stride =
++         rsrc->plane.layout.slices[transfer->level].tiled_or_linear.row_stride_B;
++      uint64_t layer_stride =
++         rsrc->image.props.dim == MALI_TEXTURE_DIMENSION_3D
++            ? rsrc->plane.layout.slices[transfer->level].tiled_or_linear.surface_stride_B
++            : rsrc->plane.layout.array_stride_B;
++      uint64_t start = slice_off +
++                       (uint64_t)eff.z * layer_stride +
++                       (uint64_t)blocks.y * row_stride;
++      uint64_t len = (eff.depth > 1 ? (uint64_t)(eff.depth - 1) * layer_stride : 0ULL) +
++                     (uint64_t)blocks.height * row_stride;
++      if (len > 0)
++         panfrost_bo_mark_cpu_dirty_range(rsrc->bo, start, len);
++      return;
++   }
++
++   panfrost_bo_mark_cpu_dirty(rsrc->bo);
++}
++
+ static void
+ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
+ {
+@@ -2358,12 +2493,14 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
+ 
+             prsrc->owns_label = pan_resource(trans->staging.rsrc)->owns_label;
+             pan_resource(trans->staging.rsrc)->owns_label = false;
++            panfrost_dirty_state_all(ctx);
+          } else {
+             bool discard = panfrost_can_discard(&prsrc->base, &transfer->box,
+                                                 transfer->usage);
+             pan_resource_modifier_legalize(ctx, prsrc,
+                                            prsrc->image.props.format, true,
+                                            discard);
++            panfrost_bo_mark_cpu_dirty(pan_resource(trans->staging.rsrc)->bo);
+             pan_blit_from_staging(pctx, trans);
+             panfrost_flush_batches_accessing_rsrc(
+                ctx, pan_resource(trans->staging.rsrc),
+@@ -2411,6 +2548,7 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
+                   prsrc->plane.layout.slices[0].tiled_or_linear.row_stride_B, 0,
+                   0, transfer->box.width, transfer->box.height, trans->map,
+                   transfer->stride, 0, 0);
++               panfrost_dirty_state_all(ctx);
+             } else {
+                panfrost_store_tiled_images(trans, prsrc);
+             }
+@@ -2425,6 +2563,8 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
+       pan_minmax_cache_invalidate(prsrc->index_cache,
+                                   util_format_get_blocksize(prsrc->base.format),
+                                   transfer->box.x, transfer->box.width);
++      if (prsrc->bo && !(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT))
++         panfrost_mark_transfer_dirty(prsrc, transfer, NULL);
+    }
+ 
+    /* Derefence the resource */
+@@ -2448,6 +2588,7 @@ panfrost_ptr_flush_region(struct pipe_context *pctx,
+    } else {
+       BITSET_SET(rsc->valid.data, transfer->level);
+    }
++   panfrost_mark_transfer_dirty(rsc, transfer, box);
+ }
+ 
+ static void
+@@ -2455,7 +2596,7 @@ panfrost_invalidate_resource(struct pipe_context *pctx,
+                              struct pipe_resource *prsrc)
+ {
+    struct panfrost_context *ctx = pan_context(pctx);
+-   struct panfrost_batch *batch = panfrost_get_render_batch(ctx);
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+    struct panfrost_resource *rsrc = pan_resource(prsrc);
+ 
+    if (!batch) {
+@@ -2578,8 +2719,10 @@ panfrost_resource_screen_init(struct pipe_screen *pscreen)
+       panfrost_resource_create_with_modifiers;
+    pscreen->resource_create = u_transfer_helper_resource_create;
+    pscreen->resource_destroy = u_transfer_helper_resource_destroy;
++#ifndef _WIN32
+    pscreen->resource_from_handle = panfrost_resource_from_handle;
+    pscreen->resource_get_handle = panfrost_resource_get_handle;
++#endif
+    pscreen->set_resource_label = panfrost_set_resource_label;
+    pscreen->resource_get_param = panfrost_resource_get_param;
+    pscreen->transfer_helper = u_transfer_helper_create(
+diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
+index e123749..18928fd 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -34,6 +34,9 @@
+ #include "pan_public.h"
+ #include "pan_resource.h"
+ #include "pan_screen.h"
++#ifdef PANFROST_EXP_GL46
++#include "pan_exp_gl46.h"
++#endif
+ #include "pan_compiler.h"
+ #include "pan_util.h"
+ #include "pan_trace.h"
+@@ -682,8 +685,13 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
+ 
+    struct panfrost_device *dev = &screen->dev;
+ 
+-   /* Our GL 3.x implementation is WIP */
+-   bool is_gl3 = dev->debug & PAN_DBG_GL3;
++   /* Our GL 3.x implementation is WIP; enable GL 3.x (GLSL 330) by default on
++    * Windows Valhall v9+ direct WGL builds unless opted out via PANFROST_WIN32_GL3=0. */
++   bool is_gl3 = (dev->debug & PAN_DBG_GL3) != 0;
++#ifdef _WIN32
++   if (dev->arch >= 9 && debug_get_bool_option("PANFROST_WIN32_GL3", true))
++      is_gl3 = true;
++#endif
+ 
+    unsigned max_tib_size =
+       pan_query_tib_size(dev->model);
+@@ -886,7 +894,7 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
+ 
+    caps->multi_draw_indirect = dev->arch >= 10;
+ 
+-   caps->start_instance =
++   caps->start_instance = pan_is_bifrost(dev) || dev->arch >= 9;
+    caps->draw_parameters = pan_is_bifrost(dev);
+ 
+    /* Mali supports GLES and QUADS. Midgard and v6 Bifrost
+@@ -949,6 +957,9 @@ panfrost_destroy_screen(struct pipe_screen *pscreen)
+    struct panfrost_screen *screen = pan_screen(pscreen);
+ 
+    panfrost_resource_screen_destroy(pscreen);
++#ifdef PANFROST_EXP_GL46
++   pan_exp_gl46_screen_destroy(pscreen);
++#endif
+    panfrost_pool_cleanup(&screen->mempools.bin);
+    panfrost_pool_cleanup(&screen->mempools.desc);
+ 
+@@ -959,14 +970,19 @@ panfrost_destroy_screen(struct pipe_screen *pscreen)
+       dev->ro->destroy(dev->ro);
+    panfrost_close_device(dev);
+ 
+-   disk_cache_destroy(screen->disk_cache);
++   panfrost_disk_cache_destroy(screen);
+    ralloc_free(pscreen);
+ }
+ 
+ static struct disk_cache *
+ panfrost_get_disk_shader_cache(struct pipe_screen *pscreen)
+ {
++#if defined(_WIN32) && !defined(ENABLE_SHADER_CACHE)
++   (void)pscreen;
++   return NULL;
++#else
+    return pan_screen(pscreen)->disk_cache;
++#endif
+ }
+ 
+ static int
+@@ -1025,8 +1041,10 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
+    /* Create the screen */
+    struct panfrost_screen *screen = rzalloc(NULL, struct panfrost_screen);
+ 
+-   if (!screen)
++   if (!screen) {
++      close(fd);
+       return NULL;
++   }
+ 
+    struct panfrost_device *dev = pan_device(&screen->base);
+ 
+@@ -1043,10 +1061,13 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
+ 
+    pan_trace_init();
+ 
++   extern void __cdecl yunluo_umd_trace(const char *fmt, ...);
+    if (panfrost_open_device(screen, fd, dev)) {
+       ralloc_free(screen);
+       return NULL;
+    }
++   yunluo_umd_trace("panfrost_create_screen: after open_device arch=%u model=%s",
++                    dev->arch, dev->model ? dev->model->name : "(null)");
+ 
+    if (dev->debug & PAN_DBG_NO_AFBC)
+       dev->has_afbc = false;
+@@ -1064,8 +1085,8 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
+ 
+    unsigned core_count = pan_query_core_count(&dev->kmod.dev->props);
+ 
+-   pan_model_device_name(screen->renderer_string, sizeof(screen->renderer_string),
+-                         dev->model, core_count, " (Panfrost)");
++   snprintf(screen->renderer_string, sizeof(screen->renderer_string),
++            "%s MC%u (Panfrost)", dev->model->name, core_count);
+ 
+    screen->heap_memory_percent =
+       driQueryOptionf(config->options, "heap_memory_percent");
+@@ -1138,58 +1159,50 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
+       panfrost_query_compression_modifiers;
+    screen->base.get_dmabuf_modifier_planes =
+       panfrost_get_dmabuf_modifier_planes;
++   yunluo_umd_trace("panfrost_create_screen: before resource_screen_init");
+    panfrost_resource_screen_init(&screen->base);
+ 
+    panfrost_init_shader_caps(screen);
+    panfrost_init_compute_caps(screen);
+    panfrost_init_screen_caps(screen);
++   yunluo_umd_trace("panfrost_create_screen: after init_caps, before disk_cache_init");
+ 
+    panfrost_disk_cache_init(screen);
++   yunluo_umd_trace("panfrost_create_screen: after disk_cache_init=%p, before pool_init bin",
++                    screen->disk_cache);
+ 
+    if (panfrost_pool_init(&screen->mempools.bin, NULL, dev, PAN_BO_EXECUTE,
+-                          4096, "Preload shaders", false, true) ||
+-       panfrost_pool_init(&screen->mempools.desc, NULL, dev, 0, 65536,
++                          4096, "Preload shaders", false, true)) {
++      yunluo_umd_trace("panfrost_create_screen: pool_init bin FAILED");
++      panfrost_destroy_screen(&(screen->base));
++      return NULL;
++   }
++   yunluo_umd_trace("panfrost_create_screen: after pool_init bin, before pool_init desc");
++   if (panfrost_pool_init(&screen->mempools.desc, NULL, dev, 0, 65536,
+                           "Preload RSDs", false, true)) {
++      yunluo_umd_trace("panfrost_create_screen: pool_init desc FAILED");
+       panfrost_destroy_screen(&(screen->base));
+       return NULL;
+    }
++   yunluo_umd_trace("panfrost_create_screen: after pool_init desc");
++   screen->mempools.bin.lock_required = true;
++   screen->mempools.desc.lock_required = true;
+ 
+    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
+       screen->base.nir_options[i] =
+          pan_get_nir_shader_compiler_options(dev->arch, i, false);
+ 
++#ifdef PANFROST_EXP_GL46
++   pan_exp_gl46_screen_init(screen);
++#endif
++
++   yunluo_umd_trace("panfrost_create_screen: before cmdstream_screen_init_v%u", dev->arch);
+    switch (dev->arch) {
+-   case 4:
+-      panfrost_cmdstream_screen_init_v4(screen);
+-      break;
+-   case 5:
+-      panfrost_cmdstream_screen_init_v5(screen);
+-      break;
+-   case 6:
+-      panfrost_cmdstream_screen_init_v6(screen);
+-      break;
+-   case 7:
+-      panfrost_cmdstream_screen_init_v7(screen);
+-      break;
+    case 9:
+       panfrost_cmdstream_screen_init_v9(screen);
+       break;
+-   case 10:
+-      panfrost_cmdstream_screen_init_v10(screen);
+-      break;
+-   case 11:
+-      panfrost_cmdstream_screen_init_v11(screen);
+-      break;
+-   case 12:
+-      panfrost_cmdstream_screen_init_v12(screen);
+-      break;
+-   case 13:
+-      panfrost_cmdstream_screen_init_v13(screen);
+-      break;
+-   case 14:
+-      panfrost_cmdstream_screen_init_v14(screen);
+-      break;
+    default:
++      yunluo_umd_trace("panfrost_create_screen: unhandled arch=%u", dev->arch);
+       debug_printf("panfrost: Unhandled architecture major %d", dev->arch);
+       panfrost_destroy_screen(&(screen->base));
+       return NULL;
+@@ -1200,5 +1213,6 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
+       panfrost_perfetto_init(dev);
+ #endif
+ 
++   yunluo_umd_trace("panfrost_create_screen: OK renderer=%s", screen->renderer_string);
+    return &screen->base;
+ }
+diff --git a/src/panfrost/compiler/bifrost/bi_opcodes.h.py b/src/panfrost/compiler/bifrost/bi_opcodes.h.py
+index 30cf720..f373ac8 100644
+--- a/src/panfrost/compiler/bifrost/bi_opcodes.h.py
++++ b/src/panfrost/compiler/bifrost/bi_opcodes.h.py
+@@ -61,9 +61,9 @@ enum bi_size {
+ struct bi_op_props {
+         const char *name;
+ 
+-        enum bifrost_message_type message : 4;
+-        enum bi_size size : 3;
+-        enum bi_sr_count sr_count : 3;
++        unsigned message : 4;
++        unsigned size : 3;
++        unsigned sr_count : 3;
+         bool sr_read : 1;
+         bool sr_write : 1;
+         bool last : 1;
+diff --git a/src/panfrost/compiler/bifrost/bifrost.h b/src/panfrost/compiler/bifrost/bifrost.h
+index 9f98d11..94172a3 100644
+--- a/src/panfrost/compiler/bifrost/bifrost.h
++++ b/src/panfrost/compiler/bifrost/bifrost.h
+@@ -103,7 +103,7 @@ struct bifrost_header {
+    unsigned zero1 : 5;
+ 
+    /* Flush-to-zero mode, leave zero for GL */
+-   enum bifrost_ftz flush_to_zero : 2;
++   unsigned flush_to_zero : 2;
+ 
+    /* Convert any infinite result of any floating-point operation to the
+     * biggest representable number */
+@@ -113,11 +113,11 @@ struct bifrost_header {
+    unsigned suppress_nan : 1;
+ 
+    /* Floating-point excception handling mode */
+-   enum bifrost_exceptions float_exceptions : 2;
++   unsigned float_exceptions : 2;
+ 
+    /* Enum describing the flow control, which matters for handling
+     * divergence and reconvergence efficiently */
+-   enum bifrost_flow flow_control : 3;
++   unsigned flow_control : 3;
+ 
+    /* Reserved */
+    unsigned zero2 : 1;
+@@ -143,8 +143,8 @@ struct bifrost_header {
+    unsigned dependency_wait : 8;
+    unsigned dependency_slot : 3;
+ 
+-   enum bifrost_message_type message_type      : 5;
+-   enum bifrost_message_type next_message_type : 5;
++   unsigned message_type      : 5;
++   unsigned next_message_type : 5;
+ } __attribute__((packed));
+ 
+ enum bifrost_packed_src {
+@@ -494,7 +494,7 @@ struct bifrost_texture_operation {
+          unsigned sampler_index_or_mode : 4;
+          unsigned index                 : 7;
+          bool immediate_indices         : 1;
+-         enum bifrost_tex_op op         : 3;
++         unsigned op         : 3;
+ 
+          /* If set for TEX/FETCH, loads texel offsets and multisample index from
+           * a staging register containing offset_x:offset_y:offset_z:ms_index
+@@ -521,7 +521,7 @@ struct bifrost_texture_operation {
+          unsigned zero : 1;
+ 
+          /* Register format for the result */
+-         enum bifrost_texture_format_full format : 4;
++         unsigned format : 4;
+ 
+          /* Write mask for the result */
+          unsigned mask : 4;
+@@ -546,10 +546,10 @@ struct bifrost_dual_texture_operation {
+    unsigned secondary_register : 6;
+ 
+    /* Format/mask for each texture */
+-   enum bifrost_texture_format secondary_format : 3;
++   unsigned secondary_format : 3;
+    unsigned secondary_mask                      : 4;
+ 
+-   enum bifrost_texture_format primary_format : 3;
++   unsigned primary_format : 3;
+    unsigned primary_mask                      : 4;
+ } __attribute__((packed));
+ 
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index f84f8b8..e37b59e 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -4235,6 +4235,9 @@ bi_compile_variant_nir(nir_shader *nir,
+                        struct util_dynarray *binary, struct pan_shader_info *pinfo,
+                        struct pan_stats *stats, enum bi_idvs_mode idvs)
+ {
++   extern void __cdecl yunluo_umd_trace(const char *fmt, ...);
++   yunluo_umd_trace("bi_compile: enter stage=%d arch=%u idvs=%d",
++                    nir->info.stage, inputs->arch, idvs);
+    bi_context *ctx = rzalloc(NULL, bi_context);
+    struct bi_shader_info info = {
+       .fau = &pinfo->fau,
+@@ -4322,6 +4325,7 @@ bi_compile_variant_nir(nir_shader *nir,
+    bi_foreach_block(ctx, block) {
+       block->index = ctx->num_blocks++;
+    }
++   yunluo_umd_trace("bi_compile: after emit_cf blocks=%u", ctx->num_blocks);
+ 
+    bi_validate(ctx, "NIR -> BIR");
+ 
+@@ -4361,6 +4365,7 @@ bi_compile_variant_nir(nir_shader *nir,
+          bi_opt_reorder_push(ctx);
+       bi_validate(ctx, "Optimization passes");
+    }
++   yunluo_umd_trace("bi_compile: after opt");
+ 
+    bi_lower_opt_instructions(ctx);
+    bi_lower_mkvec_swz(ctx);
+@@ -4418,6 +4423,7 @@ bi_compile_variant_nir(nir_shader *nir,
+ 
+       bi_validate(ctx, "Valhall passes");
+    }
++   yunluo_umd_trace("bi_compile: after valhall");
+ 
+    bi_foreach_block(ctx, block) {
+       bi_lower_branch(ctx, block);
+@@ -4465,20 +4471,27 @@ bi_compile_variant_nir(nir_shader *nir,
+    }
+ 
+    bi_register_allocate(ctx);
++   yunluo_umd_trace("bi_compile: after RA");
+ 
+    if (likely(optimize))
+       bi_opt_post_ra(ctx);
++   yunluo_umd_trace("bi_compile: after post_ra");
+ 
+    if (bifrost_debug & BIFROST_DBG_SHADERS && !skip_internal)
+       bi_print_shader(ctx, stderr);
+ 
+    bi_opt_control_flow(ctx);
++   yunluo_umd_trace("bi_compile: after opt_cf");
+ 
+    if (ctx->arch >= 9) {
+       va_assign_slots(ctx);
++      yunluo_umd_trace("bi_compile: after va_slots");
+       va_insert_flow_control_nops(ctx);
++      yunluo_umd_trace("bi_compile: after va_flow_nops");
+       va_merge_flow(ctx);
++      yunluo_umd_trace("bi_compile: after va_merge_flow");
+       va_mark_last(ctx);
++      yunluo_umd_trace("bi_compile: after va_mark_last");
+    } else {
+       bi_schedule(ctx);
+       bi_assign_scoreboard(ctx);
+@@ -4499,6 +4512,7 @@ bi_compile_variant_nir(nir_shader *nir,
+    } else {
+       bi_pack_valhall(ctx, binary);
+    }
++   yunluo_umd_trace("bi_compile: after pack size=%u", binary->size);
+ 
+    if (bifrost_debug & BIFROST_DBG_SHADERS && !skip_internal) {
+ #ifdef WITH_PANFROST_DISASSEMBLE
+diff --git a/src/panfrost/compiler/bifrost/compiler.h b/src/panfrost/compiler/bifrost/compiler.h
+index 0c82ece..cd74f19 100644
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -296,30 +296,30 @@ typedef struct {
+    /* modifiers, should only be set if applicable for a given instruction.
+     * For *IDP.v4i8, abs plays the role of sign. For bitwise ops where
+     * applicable, neg plays the role of not */
+-   bool abs : 1;
+-   bool neg : 1;
++   uint32_t abs : 1;
++   uint32_t neg : 1;
+ 
+    /* The last use of a value, should be purged from the register cache.
+     * Set by liveness analysis. */
+-   bool discard : 1;
++   uint32_t discard : 1;
+ 
+    /* For a source, the swizzle. For a destination, acts a bit like a
+     * write mask. Identity for the full 32-bit, H00 for only caring about
+     * the lower half, other values unused. */
+-   enum bi_swizzle swizzle : 5;
+-   uint32_t offset         : 3;
+-   enum bi_index_type type : 3;
++   uint32_t swizzle : 5;
++   uint32_t offset  : 3;
++   uint32_t type    : 3;
+ 
+    /* Last use of an SSA value; similar to discard, but applies to the
+     * SSA analysis and does not have any HW restrictions (discard gets
+     * sent to the hardware eventually. */
+-   bool kill_ssa : 1;
++   uint32_t kill_ssa : 1;
+ 
+    /* Register class */
+-   bool memory : 1;
++   uint32_t memory : 1;
+ 
+    /* Must be zeroed so we can hash the whole 64-bits at a time */
+-   unsigned padding : (32 - 16);
++   uint32_t padding : (32 - 16);
+ } bi_index;
+ 
+ static inline bi_index
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_lower_split_64bit.c b/src/panfrost/compiler/bifrost/valhall/va_lower_split_64bit.c
+index 6b81346..1199858 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_lower_split_64bit.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_lower_split_64bit.c
+@@ -32,10 +32,10 @@ lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr** lut)
+    if (bi_is_ssa(*src_a) && bi_is_ssa(*src_b)) {
+       bi_instr *src_ins_a = lut[src_a->value];
+       bi_instr *src_ins_b = lut[src_b->value];
+-      if (src_ins_a->op == BI_OPCODE_SPLIT_I32 && src_ins_a == src_ins_b) {
++      if (src_ins_a && src_ins_a->op == BI_OPCODE_SPLIT_I32 && src_ins_a == src_ins_b) {
+          bi_index split_src = src_ins_a->src[0];
+          if (!bi_is_ssa(split_src) ||
+-             lut[split_src.value]->op == BI_OPCODE_COLLECT_I32)
++             (lut[split_src.value] && lut[split_src.value]->op == BI_OPCODE_COLLECT_I32))
+             return;
+       }
+    }
+@@ -67,7 +67,7 @@ va_lower_split_64bit(bi_context *ctx)
+    /* Record producers */
+    bi_foreach_block(ctx, block) {
+       bi_foreach_instr_in_block(block, I) {
+-         bi_foreach_dest(I, d) {
++         bi_foreach_ssa_dest(I, d) {
+             lut[I->dest[d].value] = I;
+          }
+       }
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_optimize.c b/src/panfrost/compiler/bifrost/valhall/va_optimize.c
+index 8845f46..649c097 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_optimize.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_optimize.c
+@@ -227,6 +227,9 @@ va_fuse_cmp(bi_context *ctx, bi_instr **lut, const BITSET_WORD *multiple,
+    bi_instr *src0_ins = lut[I->src[0].value];
+    bi_instr *src1_ins = lut[I->src[1].value];
+ 
++   if (!src0_ins || !src1_ins)
++      return false;
++
+    /* %1 = FCMP(a, b)
+     * %2 = LSHIFT_X(%1, %1, 0)
+     * We cannot fold that.
+@@ -308,6 +311,8 @@ va_propagate_replicate_wide(bi_context *ctx, bi_instr **lut, bi_instr *I)
+       bi_instr *src_ins = lut[src->value];
+ 
+       assert(src_ins && "src has no corresponding instruction");
++      if (!src_ins)
++         continue;
+ 
+       bi_index new_src = bi_null();
+       unsigned tmp[4];
+@@ -369,7 +374,7 @@ va_optimize_forward(bi_context *ctx)
+       /* Record usage across blocks */
+       bi_foreach_block(ctx, block) {
+          bi_foreach_instr_in_block(block, I) {
+-            bi_foreach_dest(I, d) {
++            bi_foreach_ssa_dest(I, d) {
+                lut[I->dest[d].value] = I;
+             }
+ 
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_pack.c b/src/panfrost/compiler/bifrost/valhall/va_pack.c
+index 3713bcf..460b3fe 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_pack.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_pack.c
+@@ -17,16 +17,69 @@
+  * Unreachable for encoding failures, when hitting an invalid instruction.
+  * Prints the (first) failing instruction to aid debugging.
+  */
++extern void __cdecl yunluo_umd_trace(const char *fmt, ...);
++static bi_context *g_yunluo_pack_ctx = NULL;
++
++static void
++yunluo_trace_bi_instr(const char *tag, const bi_instr *I)
++{
++   const char *opname = (I->op < BI_NUM_OPCODES && bi_opcode_props[I->op].name)
++                           ? bi_opcode_props[I->op].name
++                           : "?";
++   char buf[512];
++   int off = snprintf(buf, sizeof(buf),
++                      "%s op=%u(%s) nd=%u ns=%u flow=%u slot=%u rf=%u vs=%u tbl=%u imm=%u/%u/%u bo=%d:",
++                      tag, (unsigned)I->op, opname,
++                      (unsigned)I->nr_dests, (unsigned)I->nr_srcs,
++                      (unsigned)I->flow, (unsigned)I->slot,
++                      (unsigned)I->register_format, (unsigned)I->vecsize,
++                      I->table, I->varying_index, I->sampler_index, I->texture_index,
++                      I->branch_offset);
++   for (unsigned d = 0; d < I->nr_dests && d < 4 && off > 0 && off < (int)sizeof(buf) - 48; d++) {
++      bi_index idx = I->dest[d];
++      off += snprintf(buf + off, sizeof(buf) - off, " D%u=t%u:v%u:s%u:o%u:m%u",
++                      d, idx.type, idx.value, idx.swizzle, idx.offset, idx.memory);
++   }
++   for (unsigned s = 0; s < I->nr_srcs && s < 6 && off > 0 && off < (int)sizeof(buf) - 48; s++) {
++      bi_index idx = I->src[s];
++      off += snprintf(buf + off, sizeof(buf) - off, " S%u=t%u:v%u:s%u:o%u:a%u:n%u:d%u:m%u",
++                      s, idx.type, idx.value, idx.swizzle, idx.offset,
++                      idx.abs, idx.neg, idx.discard, idx.memory);
++   }
++   yunluo_umd_trace("%s", buf);
++}
++
+ NORETURN static void PRINTFLIKE(2, 3)
+    invalid_instruction(const bi_instr *I, const char *cause, ...)
+ {
+-   fputs("\nInvalid ", stderr);
+-
++   char cbuf[256];
+    va_list ap;
+    va_start(ap, cause);
+-   vfprintf(stderr, cause, ap);
++   vsnprintf(cbuf, sizeof(cbuf), cause, ap);
+    va_end(ap);
+ 
++   yunluo_umd_trace("va_pack INVALID: cause=%s stage=%d arch=%u idvs=%d",
++                    cbuf,
++                    g_yunluo_pack_ctx ? (int)g_yunluo_pack_ctx->stage : -1,
++                    g_yunluo_pack_ctx ? g_yunluo_pack_ctx->arch : 0,
++                    g_yunluo_pack_ctx ? (int)g_yunluo_pack_ctx->idvs : -1);
++   yunluo_trace_bi_instr("BAD", I);
++   if (g_yunluo_pack_ctx) {
++      unsigned dumped = 0;
++      bi_foreach_block(g_yunluo_pack_ctx, blk) {
++         bi_foreach_instr_in_block(blk, J) {
++            if (dumped >= 40)
++               break;
++            char tag[16];
++            snprintf(tag, sizeof(tag), "%s#%u", (J == I) ? "*" : "I", dumped);
++            yunluo_trace_bi_instr(tag, J);
++            dumped++;
++         }
++      }
++   }
++
++   fputs("\nInvalid ", stderr);
++   fputs(cbuf, stderr);
+    fputs(":\n\t", stderr);
+    bi_print_instr(I, stderr);
+    fprintf(stderr, "\n");
+@@ -1208,8 +1261,12 @@ void
+ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
+ {
+    unsigned orig_size = emission->size;
++   g_yunluo_pack_ctx = ctx;
+ 
++   yunluo_umd_trace("va_pack: enter stage=%d arch=%u idvs=%d",
++                    (int)ctx->stage, ctx->arch, (int)ctx->idvs);
+    va_validate(stderr, ctx);
++   yunluo_umd_trace("va_pack: after va_validate");
+ 
+    /* Late lowering */
+    if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend)
+diff --git a/src/panfrost/compiler/bifrost/valhall/valhall.h b/src/panfrost/compiler/bifrost/valhall/valhall.h
+index 522832c..a55ff46 100644
+--- a/src/panfrost/compiler/bifrost/valhall/valhall.h
++++ b/src/panfrost/compiler/bifrost/valhall/valhall.h
+@@ -62,14 +62,14 @@ struct va_src_info {
+    bool halfswizzle  : 1;
+    bool widen        : 1;
+    bool combine      : 1;
+-   enum va_size size : 2;
++   unsigned size : 2;
+ } __attribute__((packed));
+ 
+ struct va_opcode_info {
+    uint64_t exact;
+    struct va_src_info srcs[4];
+    uint8_t type_size         : 8;
+-   enum va_unit unit         : 3;
++   unsigned unit         : 3;
+    unsigned nr_srcs          : 3;
+    unsigned nr_staging_srcs  : 2;
+    unsigned nr_staging_dests : 2;
+diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
+index 371f00e..907f587 100644
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -239,14 +239,14 @@ enum pan_varying_section {
+ 
+ struct pan_varying_slot {
+    /* GLSL/SPIR-V location of the varying slot */
+-   gl_varying_slot location : 7;
++   unsigned location : 7;
+ 
+    /* Format of the varying slot in memory
+     * (really nir_alu_type, but the compiler screams at you if you don't lie) */
+    unsigned alu_type : 8;
+    unsigned ncomps : 3;
+ 
+-   enum pan_varying_section section : 2;
++   unsigned section : 2;
+ 
+    /* Offset of the varying slot in the specified section of the varying
+     * buffer.  For special VS outputs (see PAN_ATTRIB_VARYING_BITS), this is
+@@ -291,8 +291,6 @@ enum ENUM_PACKED pan_varying_knowledge {
+  * use `pan_varying_slot_is_empty` to check if slots are empty.  Empty slots are
+  * ignored by finding functions.
+  */
+-PRAGMA_DIAGNOSTIC_PUSH
+-PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_varying_layout {
+    uint8_t count;
+    enum pan_varying_knowledge known;
+@@ -301,7 +299,6 @@ struct pan_varying_layout {
+ 
+    struct pan_varying_slot slots[PAN_MAX_VARYINGS];
+ };
+-PRAGMA_DIAGNOSTIC_POP
+ 
+ static inline const struct pan_varying_slot *
+ pan_varying_layout_find_slot(const struct pan_varying_layout *layout,
+diff --git a/src/panfrost/compiler/pan_nir.h b/src/panfrost/compiler/pan_nir.h
+index 934a155..e4f28cb 100644
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -273,8 +273,8 @@ bool pan_nir_lower_divergent_scratch(nir_shader *shader, unsigned arch);
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_bi_tex_flags {
+-   bool skip : 1;
+-   bool explicit_lod : 1;
++   unsigned skip : 1;
++   unsigned explicit_lod : 1;
+    unsigned _pad : 14;
+    unsigned sampler_idx : 8;
+    unsigned texture_idx : 8;
+@@ -301,23 +301,23 @@ enum pan_bi_sample_loc {
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_va_tex_flags {
+-   bool wide_indices : 1;
+-   bool array_enable : 1;
+-   bool texel_offset : 1;
+-   bool compare_enable : 1;
++   unsigned wide_indices : 1;
++   unsigned array_enable : 1;
++   unsigned texel_offset : 1;
++   unsigned compare_enable : 1;
+    unsigned lod_mode : 3;
+-   bool derivative_enable : 1;
+-   bool force_delta_enable : 1;
+-   bool lod_bias_disable : 1;
+-   bool lod_clamp_disable : 1;
++   unsigned derivative_enable : 1;
++   unsigned force_delta_enable : 1;
++   unsigned lod_bias_disable : 1;
++   unsigned lod_clamp_disable : 1;
+    /* For 1D, 2D and 3D textures, this makes the hardware read an extra q
+     * coordinate and divide the other coordinates by it. For cube maps, it
+     * instead makes the hardware build the cube map descriptor internally
+     * from the raw direction vector.
+     */
+-   bool projection_enable : 1;
+-   enum pan_bi_sample_loc var_sample_loc : 2;
+-   bool var_buf_src_f16 : 1;
++   unsigned projection_enable : 1;
++   unsigned var_sample_loc : 2;
++   unsigned var_buf_src_f16 : 1;
+    unsigned _pad : 17;
+ };
+ PRAGMA_DIAGNOSTIC_POP
+@@ -332,8 +332,8 @@ enum pan_bi_varying_name {
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_bi_var_special_flags {
+-   enum pan_bi_varying_name name : 2;
+-   enum pan_bi_sample_loc sample_loc : 2;
++   unsigned name : 2;
++   unsigned sample_loc : 2;
+    unsigned _pad : 28;
+ };
+ PRAGMA_DIAGNOSTIC_POP
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index ed00eb1..0536633 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -7,6 +7,7 @@
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <pthread.h>
++#include <sched.h>
+ #include <string.h>
+ #include <xf86drm.h>
+ #include <sys/eventfd.h>
+@@ -175,6 +176,25 @@ err_free_bo:
+    return NULL;
+ }
+ 
++#ifdef _WIN32
++extern int __cdecl mali_drm_adopt_runtime_bo(int fd, uint64_t address,
++                                             uint64_t bytes, uint32_t *gem);
++struct pan_kmod_bo *
++panfrost_kmod_adopt_runtime_bo(struct pan_kmod_dev *dev, uint64_t address,
++                               uint64_t bytes)
++{
++   uint32_t handle = 0;
++   if (mali_drm_adopt_runtime_bo(dev->fd, address, bytes, &handle))
++      return NULL;
++   struct pan_kmod_bo *bo = panfrost_kmod_bo_import_handle(dev, handle, bytes);
++   if (!bo) {
++      struct drm_gem_close close_req = { .handle = handle };
++      pan_kmod_ioctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_req);
++   }
++   return bo;
++}
++#endif
++
+ static inline int
+ panfrost_kmod_prime_fd_to_handle(struct pan_kmod_dev *dev, int fd,
+                                  uint32_t *handle)
+@@ -354,12 +374,17 @@ static struct pan_kmod_dev *
+ panfrost_kmod_dev_create(int fd, uint32_t flags,
+                          const struct pan_kmod_allocator *allocator)
+ {
++   extern void __cdecl yunluo_umd_trace(const char *fmt, ...);
+    struct pan_kmod_driver drv_info;
+ 
+-   if (!pan_kmod_drm_drv_match(fd, "panfrost", &drv_info))
++   if (!pan_kmod_drm_drv_match(fd, "panfrost", &drv_info)) {
++       yunluo_umd_trace("panfrost_kmod_dev_create: drv_match FAILED fd=%d", fd);
+        return NULL;
++   }
+ 
+    if (!pan_kmod_driver_version_at_least(&drv_info, 1, 1)) {
++      yunluo_umd_trace("panfrost_kmod_dev_create: version too old %d.%d",
++                       drv_info.version.major, drv_info.version.minor);
+       mesa_loge("kernel driver is too old (requires at least 1.1, found %d.%d)",
+                 drv_info.version.major, drv_info.version.minor);
+       return NULL;
+@@ -379,13 +404,18 @@ panfrost_kmod_dev_create(int fd, uint32_t flags,
+       .prime_fd_to_handle = panfrost_kmod_prime_fd_to_handle,
+    };
+ 
++   struct util_sync_provider *sync_ops = util_sync_provider_drm(fd);
+    int ret = pan_kmod_dev_init(&panfrost_dev->base, fd, flags, &drv_info,
+-                               allocator, &panfrost_kmod_ops,
+-                               util_sync_provider_drm(fd));
+-   if (ret)
++                               allocator, &panfrost_kmod_ops, sync_ops);
++   if (ret) {
++      yunluo_umd_trace("panfrost_kmod_dev_create: dev_init FAILED ret=%d sync_ops=%p", ret, sync_ops);
+       goto kmod_init_fail;
++   }
+ 
+    panfrost_dev_query_props(&panfrost_dev->base);
++   yunluo_umd_trace("panfrost_kmod_dev_create: OK v%d.%d gpu_id=0x%x sync_ops=%p",
++                    drv_info.version.major, drv_info.version.minor,
++                    panfrost_dev->base.props.gpu_id, sync_ops);
+ 
+    return &panfrost_dev->base;
+ 
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.h b/src/panfrost/lib/kmod/panfrost_kmod.h
+index 18bc490..d5294a3 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.h
++++ b/src/panfrost/lib/kmod/panfrost_kmod.h
+@@ -15,4 +15,10 @@ int
+ panfrost_kmod_submit(struct pan_kmod_dev *pan_kdev,
+                      struct drm_panfrost_submit *submit);
+ 
++#ifdef _WIN32
++struct pan_kmod_bo *
++panfrost_kmod_adopt_runtime_bo(struct pan_kmod_dev *dev, uint64_t address,
++                               uint64_t bytes);
++#endif
++
+ #endif /* PANFROST_KMOD_H_ */
+diff --git a/src/panfrost/lib/pan_blend.h b/src/panfrost/lib/pan_blend.h
+index 0a84d4a..ccc5577 100644
+--- a/src/panfrost/lib/pan_blend.h
++++ b/src/panfrost/lib/pan_blend.h
+@@ -18,12 +18,12 @@ struct MALI_BLEND_EQUATION;
+ struct pan_blend_equation {
+    unsigned blend_enable                  : 1;
+    unsigned is_float                      : 1;
+-   enum pipe_blend_func rgb_func          : 3;
+-   enum pipe_blendfactor rgb_src_factor   : 5;
+-   enum pipe_blendfactor rgb_dst_factor   : 5;
+-   enum pipe_blend_func alpha_func        : 3;
+-   enum pipe_blendfactor alpha_src_factor : 5;
+-   enum pipe_blendfactor alpha_dst_factor : 5;
++   unsigned rgb_func          : 3;
++   unsigned rgb_src_factor   : 5;
++   unsigned rgb_dst_factor   : 5;
++   unsigned alpha_func        : 3;
++   unsigned alpha_src_factor : 5;
++   unsigned alpha_dst_factor : 5;
+    unsigned color_mask                    : 4;
+ };
+ 
+diff --git a/src/panfrost/lib/pan_trace.c b/src/panfrost/lib/pan_trace.c
+index bbaef51..9530e90 100644
+--- a/src/panfrost/lib/pan_trace.c
++++ b/src/panfrost/lib/pan_trace.c
+@@ -5,6 +5,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <strings.h>
+ #include "pan_trace.h"
+ 
+ #include "util/os_misc.h"
+diff --git a/src/util/blake3/blake3_neon.c b/src/util/blake3/blake3_neon.c
+index e1cee12..f0f3cea 100644
+--- a/src/util/blake3/blake3_neon.c
++++ b/src/util/blake3/blake3_neon.c
+@@ -50,7 +50,7 @@ INLINE uint32x4_t rot12_128(uint32x4_t x) {
+ INLINE uint32x4_t rot8_128(uint32x4_t x) {
+   // See comment in rot16_128.
+   // return vorrq_u32(vshrq_n_u32(x, 8), vshlq_n_u32(x, 32 - 8));
+-#if defined(__clang__)
++#if defined(__clang__) && !defined(_MSC_VER)
+   return vreinterpretq_u32_u8(__builtin_shufflevector(vreinterpretq_u8_u32(x), vreinterpretq_u8_u32(x), 1,2,3,0,5,6,7,4,9,10,11,8,13,14,15,12));
+ #elif __GNUC__ * 10000 + __GNUC_MINOR__ * 100 >=40700
+   static const uint8x16_t r8 = {1,2,3,0,5,6,7,4,9,10,11,8,13,14,15,12};
+diff --git a/src/util/libsync.h b/src/util/libsync.h
+index b22b75a..1afd2de 100644
+--- a/src/util/libsync.h
++++ b/src/util/libsync.h
+@@ -128,6 +128,21 @@ static inline int sync_wait(int fd, int timeout)
+ 	fds.events = POLLIN;
+ 
+ 	do {
++#ifdef _WIN32
++		int64_t t0 = 0, t1 = 0; (void)t0; (void)t1;
++		ret = poll(&fds, 1, timeout);
++		if (ret > 0) {
++			if (fds.revents & (POLLERR | POLLNVAL)) {
++				errno = EINVAL;
++				return -1;
++			}
++			return 0;
++		} else if (ret == 0) {
++			errno = ETIME;
++			return -1;
++		}
++		timeout = 0;
++#else
+ 		clock_gettime(CLOCK_MONOTONIC, &poll_start);
+ 		ret = poll(&fds, 1, timeout);
+ 		clock_gettime(CLOCK_MONOTONIC, &poll_end);
+@@ -143,6 +158,7 @@ static inline int sync_wait(int fd, int timeout)
+ 		}
+ 		timeout -= (poll_end.tv_sec - poll_start.tv_sec) * 1000 +
+ 			(poll_end.tv_nsec - poll_end.tv_nsec) / 1000000;
++#endif
+ 	} while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+ 
+ 	return ret;
+@@ -150,6 +166,11 @@ static inline int sync_wait(int fd, int timeout)
+ 
+ static inline int sync_merge(const char *name, int fd1, int fd2)
+ {
++#ifdef _WIN32
++	(void)name; (void)fd1; (void)fd2;
++	errno = ENOTTY;
++	return -1;
++#else
+ 	struct sync_merge_data data = {{0}};
+ 	int ret;
+ 
+@@ -164,6 +185,7 @@ static inline int sync_merge(const char *name, int fd1, int fd2)
+ 		return ret;
+ 
+ 	return data.fence;
++#endif
+ }
+ 
+ /**
+@@ -172,12 +194,21 @@ static inline int sync_merge(const char *name, int fd1, int fd2)
+ static inline bool
+ sync_valid_fd(int fd)
+ {
++#ifdef _WIN32
++	(void)fd;
++	return false;
++#else
+ 	struct sync_file_info info = {{0}};
+ 	return ioctl(fd, SYNC_IOC_FILE_INFO, &info) >= 0;
++#endif
+ }
+ 
+ static inline struct sync_file_info* sync_file_info(int32_t fd)
+ {
++#ifdef _WIN32
++    (void)fd;
++    return NULL;
++#else
+     struct sync_file_info local_info;
+     struct sync_file_info *info;
+     int err;
+@@ -202,6 +233,7 @@ static inline struct sync_file_info* sync_file_info(int32_t fd)
+     }
+ 
+     return info;
++#endif
+ }
+ 
+ #endif /* DETECT_OS_ANDROID */
+diff --git a/src/util/os_mman.h b/src/util/os_mman.h
+index 1567ee7..1fa0835 100644
+--- a/src/util/os_mman.h
++++ b/src/util/os_mman.h
+@@ -40,7 +40,7 @@
+ 
+ #include "util/detect_os.h"
+ 
+-#if DETECT_OS_POSIX
++#if DETECT_OS_POSIX || DETECT_OS_WINDOWS
+ #  include <sys/mman.h>
+ #else
+ #  error Unsupported OS
+@@ -51,7 +51,12 @@ extern "C" {
+ #endif
+ 
+ 
+-#if DETECT_OS_ANDROID && !defined(__LP64__)
++#if DETECT_OS_WINDOWS
++#  define os_mmap(addr, length, prot, flags, fd, offset) \
++             mmap(addr, length, prot, flags, fd, offset)
++#  define os_munmap(addr, length) \
++             munmap(addr, length)
++#elif DETECT_OS_ANDROID && !defined(__LP64__)
+ /* 32-bit needs mmap64 for 64-bit offsets */
+ #  define os_mmap(addr, length, prot, flags, fd, offset) \
+              mmap64(addr, length, prot, flags, fd, offset)
