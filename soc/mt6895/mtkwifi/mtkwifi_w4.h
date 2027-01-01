@@ -19,6 +19,7 @@
 #define WF4_IE_MAX          1024u
 #define WF4_FRAME_MAX       1600u
 #define WF4_SAVED_MAX       512u
+#define WF4_ASSOC_MAX       512u
 
 /* SOC7_0 / MT6637 hardware WLAN indices used by the station path. */
 #define WF4_WLAN_AP         5u
@@ -72,6 +73,7 @@ typedef struct _WF4_JOIN {
     uint32_t auth_upper;
     uint32_t pmk_len;
     uint32_t rsn_len;
+    uint32_t host_supplicant;
     uint8_t  ssid[WF4_SSID_MAX];
     uint8_t  bssid[6];
     uint8_t  pmk[32];
@@ -176,6 +178,17 @@ typedef struct _WF4_STATION {
     uint32_t m4_tx;
     uint32_t gtk_found;
     uint32_t port_open;
+    uint32_t host_pair_key;
+    uint32_t host_group_key;
+    uint32_t host_keys_committed;
+    uint32_t assoc_status_code;
+    uint32_t assoc_req_len;
+    uint32_t assoc_rsp_len;
+    uint32_t disconnect_by_peer;
+    uint32_t disconnect_is_deauth;
+    uint32_t disconnect_reason;
+    uint8_t  assoc_req[WF4_ASSOC_MAX];
+    uint8_t  assoc_rsp[WF4_ASSOC_MAX];
 } WF4_STATION;
 
 int wf4_channel_band(uint32_t channel);
@@ -208,7 +221,13 @@ int wf4_station_receive_raw(WF4_STATION *s, const uint8_t *data,
                             uint32_t bytes, uint64_t now_us);
 int wf4_station_output(WF4_STATION *s, const void *frame, uint32_t bytes);
 void wf4_station_disconnect(WF4_STATION *s, int error);
+void wf4_station_disconnect_reason(WF4_STATION *s, int error,
+                                    uint32_t reason);
 void wf4_station_clear_secrets(WF4_STATION *s);
+int wf4_station_host_set_pairwise(WF4_STATION *s, const uint8_t key[16]);
+int wf4_station_host_set_group(WF4_STATION *s, const uint8_t key[16],
+                               uint32_t key_index, const uint8_t rsc[8]);
+int wf4_station_host_commit_keys(WF4_STATION *s);
 
 int wf4_build_command(const WF4_STATION *s, uint32_t cmd, uint32_t seq,
                       uint8_t *out, uint32_t capacity, uint32_t *used);

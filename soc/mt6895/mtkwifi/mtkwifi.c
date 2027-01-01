@@ -855,6 +855,13 @@ typedef struct _WF_W5B_BSS {
     uint8_t  body[MTK_WIFI_W5B_BODY_MAX];
 } WF_W5B_BSS;
 
+#define WF_W5B_POOL_TAG       0x42355746U /* 'FW5B' */
+
+typedef struct _WF_W5B_FRAME {
+    uint32_t len;
+    uint8_t  data[MTK_WIFI_W5B_FRAME_MAX];
+} WF_W5B_FRAME;
+
 typedef struct _WIFI_W5B_STATE {
     volatile LONG Active;
     volatile LONG ScanAbort;
@@ -867,6 +874,41 @@ typedef struct _WIFI_W5B_STATE {
     uint32_t NextScanSeq;
     uint32_t BssCount;
     WF_W5B_BSS Bss[MTK_WIFI_W5B_MAX_BSS];
+
+    KSPIN_LOCK DataLock;
+    WF_W5B_FRAME *TxSlots;
+    WF_W5B_FRAME *RxSlots;
+    uint32_t TxHead;
+    uint32_t TxTail;
+    uint32_t TxCount;
+    uint32_t RxHead;
+    uint32_t RxTail;
+    uint32_t RxCount;
+    uint32_t TxDropped;
+    uint32_t TxSent;
+    uint32_t TxErrors;
+    uint32_t RxDropped;
+    uint32_t RxDelivered;
+    uint32_t ServiceErrors;
+
+    volatile LONG StationActive;
+    volatile LONG LinkPhase;      /* 0 idle, 1 associated/wait keys, 2 run */
+    volatile LONG Authorized;
+    uint8_t  ConnBssid[6];
+    uint8_t  ConnPad[2];
+    uint32_t ConnChannel;
+    uint32_t ConnBand;
+    int32_t  ConnRssi;
+    uint32_t ConnAuthUpper;
+
+    volatile LONG DisconnectPending;
+    uint32_t DefaultKeyId;
+    uint32_t DefaultKeySet;
+    uint8_t  DiscBssid[6];
+    uint8_t  DiscIsDeauth;
+    uint8_t  DiscByPeer;
+    uint32_t DiscReason;
+    uint32_t DiscStatusCode;
 } WIFI_W5B_STATE;
 
 /* NDIS bridge hooks (registered by mtkwifi_ndis.c MiniportInitializeEx). */
@@ -7229,7 +7271,8 @@ static int wf_w4_station_command(void *ctx, const WF4_STATION *s,
         }
     }
     if (cmd == WF4_CMD_PAIRWISE_KEY && s->handshake >= 3u &&
-        s->m4_tx > 0u) {
+        (s->m4_tx > 0u ||
+         (s->join.host_supplicant != 0u && s->host_keys_committed != 0u))) {
         /* xaga MT6637: let M4 leave unencrypted before installing keys. */
         wf_delay_us(30000u);
     }
@@ -7393,6 +7436,8 @@ static int wf_w4_is_dhcp_offer(const uint8_t *p, uint32_t n)
 
 static void wf_w5_deliver_rx(WIFI_RUN_CTX *c, const uint8_t *frame,
                              uint32_t bytes);
+static void wf_w5b_deliver_eth(WIFI_RUN_CTX *c, const uint8_t *frame,
+                               uint32_t bytes);
 
 static void wf_w4_station_ethernet(void *ctx, const void *frame,
                                    uint32_t bytes)
@@ -7423,6 +7468,9 @@ static void wf_w4_station_ethernet(void *ctx, const void *frame,
     }
     if (c->dev != NULL && c->dev->W5.Active != 0) {
         wf_w5_deliver_rx(c, p, bytes);
+    }
+    if (c->dev != NULL && c->dev->W5B.Active != 0) {
+        wf_w5b_deliver_eth(c, p, bytes);
     }
 }
 
@@ -8865,6 +8913,8 @@ static int wf_w5b_boot_core(PMTK_WIFI_DEVICE dev)
     c->res = r;
     c->w2res = w2;
     c->w3res = w3;
+    c->w4res = &dev->LastResultW4;
+    wf_zero(&dev->LastResultW4, sizeof(dev->LastResultW4));
     c->w3.fem_profile = dev->W3FemProfile;
     if (c->w3.fem_profile > MTK_WIFI_W3_FEM_MAX_PROFILE) {
         c->w3.fem_profile = MTK_WIFI_W3_FEM_DEFAULT;
@@ -8880,6 +8930,11 @@ static int wf_w5b_boot_core(PMTK_WIFI_DEVICE dev)
     dev->W5B.LastScanDetail = 0;
     dev->W5B.NextScanSeq = 0x70u;
     dev->W5B.BssCount = 0;
+    dev->W5B.StationActive = 0;
+    dev->W5B.LinkPhase = 0;
+    dev->W5B.Authorized = 0;
+    dev->W5B.DisconnectPending = 0;
+    dev->W5B.ServiceErrors = 0;
 
     wf_logf("mtkwifi: W5B boot start firmware_dir=C:\\Windows\\System32\\drivers\\mtkwifi fem_profile=%u",
             c->w3.fem_profile);
@@ -9073,7 +9128,8 @@ static int wf_w5b_scan_core(PMTK_WIFI_DEVICE dev)
     uint32_t round;
     uint32_t i;
 
-    if (dev == NULL || dev->W5B.Active == 0 || dev->W5B.BootOk == 0) {
+    if (dev == NULL || dev->W5B.Active == 0 || dev->W5B.BootOk == 0 ||
+        dev->W5B.StationActive != 0) {
         if (dev != NULL) {
             dev->W5B.LastScanOk = 0;
             dev->W5B.LastScanStage = MTK_WIFI_W3_STAGE_W2_BOOT;
@@ -9197,6 +9253,847 @@ static int wf_w5b_scan_core(PMTK_WIFI_DEVICE dev)
     return 1;
 }
 
+/* ------------------------------------------------------------------------- */
+/* W5B-2 host-supplicant station + 802.3 TX/RX data path                     */
+/* ------------------------------------------------------------------------- */
+static int wf_w5b_alloc_rings(PMTK_WIFI_DEVICE dev)
+{
+    SIZE_T sz = (SIZE_T)sizeof(WF_W5B_FRAME) * MTK_WIFI_W5B_TX_SLOTS;
+    WF_W5B_FRAME *tx;
+    WF_W5B_FRAME *rx;
+    KIRQL irql;
+
+    if (dev->W5B.TxSlots != NULL && dev->W5B.RxSlots != NULL) return 1;
+    tx = (WF_W5B_FRAME *)ExAllocatePoolWithTag(NonPagedPoolNx, sz,
+                                               WF_W5B_POOL_TAG);
+    rx = (WF_W5B_FRAME *)ExAllocatePoolWithTag(
+        NonPagedPoolNx,
+        (SIZE_T)sizeof(WF_W5B_FRAME) * MTK_WIFI_W5B_RX_SLOTS,
+        WF_W5B_POOL_TAG);
+    if (tx == NULL || rx == NULL) {
+        if (tx != NULL) ExFreePoolWithTag(tx, WF_W5B_POOL_TAG);
+        if (rx != NULL) ExFreePoolWithTag(rx, WF_W5B_POOL_TAG);
+        wf_logf("mtkwifi: W5B data ring allocation failed");
+        return 0;
+    }
+    wf_zero(tx, sz);
+    wf_zero(rx, (SIZE_T)sizeof(WF_W5B_FRAME) * MTK_WIFI_W5B_RX_SLOTS);
+    irql = KeAcquireSpinLockRaiseToDpc(&dev->W5B.DataLock);
+    dev->W5B.TxSlots = tx;
+    dev->W5B.RxSlots = rx;
+    dev->W5B.TxHead = dev->W5B.TxTail = dev->W5B.TxCount = 0u;
+    dev->W5B.RxHead = dev->W5B.RxTail = dev->W5B.RxCount = 0u;
+    dev->W5B.TxDropped = 0u;
+    dev->W5B.TxSent = 0u;
+    dev->W5B.TxErrors = 0u;
+    dev->W5B.RxDropped = 0u;
+    dev->W5B.RxDelivered = 0u;
+    KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+    wf_logf("mtkwifi: W5B data rings ready tx=%u rx=%u",
+            MTK_WIFI_W5B_TX_SLOTS, MTK_WIFI_W5B_RX_SLOTS);
+    return 1;
+}
+
+static void wf_w5b_free_rings(PMTK_WIFI_DEVICE dev)
+{
+    WF_W5B_FRAME *tx = NULL;
+    WF_W5B_FRAME *rx = NULL;
+    KIRQL irql;
+
+    if (dev == NULL) return;
+    irql = KeAcquireSpinLockRaiseToDpc(&dev->W5B.DataLock);
+    tx = dev->W5B.TxSlots;
+    rx = dev->W5B.RxSlots;
+    dev->W5B.TxSlots = NULL;
+    dev->W5B.RxSlots = NULL;
+    dev->W5B.TxHead = dev->W5B.TxTail = dev->W5B.TxCount = 0u;
+    dev->W5B.RxHead = dev->W5B.RxTail = dev->W5B.RxCount = 0u;
+    KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+    if (tx != NULL) ExFreePoolWithTag(tx, WF_W5B_POOL_TAG);
+    if (rx != NULL) ExFreePoolWithTag(rx, WF_W5B_POOL_TAG);
+}
+
+static void wf_w5b_flush_rings(PMTK_WIFI_DEVICE dev)
+{
+    KIRQL irql;
+    if (dev == NULL) return;
+    irql = KeAcquireSpinLockRaiseToDpc(&dev->W5B.DataLock);
+    dev->W5B.TxHead = dev->W5B.TxTail = dev->W5B.TxCount = 0u;
+    dev->W5B.RxHead = dev->W5B.RxTail = dev->W5B.RxCount = 0u;
+    KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+}
+
+static void wf_w5b_deliver_eth(WIFI_RUN_CTX *c, const uint8_t *frame,
+                               uint32_t bytes)
+{
+    PMTK_WIFI_DEVICE dev = c != NULL ? c->dev : NULL;
+    KIRQL irql;
+    WF_W5B_FRAME *slot;
+
+    if (dev == NULL || frame == NULL || bytes < 14u || bytes > 1514u ||
+        dev->W5B.Active == 0) {
+        return;
+    }
+    irql = KeAcquireSpinLockRaiseToDpc(&dev->W5B.DataLock);
+    if (dev->W5B.RxSlots != NULL &&
+        dev->W5B.RxCount < MTK_WIFI_W5B_RX_SLOTS) {
+        slot = &dev->W5B.RxSlots[dev->W5B.RxHead];
+        slot->len = bytes;
+        wf_copy(slot->data, frame, bytes);
+        dev->W5B.RxHead = (dev->W5B.RxHead + 1u) % MTK_WIFI_W5B_RX_SLOTS;
+        dev->W5B.RxCount++;
+        dev->W5B.RxDelivered++;
+    } else {
+        dev->W5B.RxDropped++;
+    }
+    KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+}
+
+static void wf_w5b_drain_tx(PMTK_WIFI_DEVICE dev)
+{
+    WIFI_RUN_CTX *c = &dev->Run;
+    uint8_t frame[MTK_WIFI_W5B_FRAME_MAX];
+
+    for (;;) {
+        KIRQL irql;
+        uint32_t len = 0u;
+        int e;
+
+        irql = KeAcquireSpinLockRaiseToDpc(&dev->W5B.DataLock);
+        if (dev->W5B.TxSlots == NULL || dev->W5B.TxCount == 0u) {
+            KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+            break;
+        }
+        len = dev->W5B.TxSlots[dev->W5B.TxTail].len;
+        if (len > sizeof(frame)) len = (uint32_t)sizeof(frame);
+        wf_copy(frame, dev->W5B.TxSlots[dev->W5B.TxTail].data, len);
+        KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+
+        e = wf4_station_output(&c->w4.sta, frame, len);
+        if (e == -16) break;
+        irql = KeAcquireSpinLockRaiseToDpc(&dev->W5B.DataLock);
+        if (dev->W5B.TxCount != 0u) {
+            dev->W5B.TxTail = (dev->W5B.TxTail + 1u) % MTK_WIFI_W5B_TX_SLOTS;
+            dev->W5B.TxCount--;
+        }
+        if (e == 0) dev->W5B.TxSent++;
+        else dev->W5B.TxErrors++;
+        KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+    }
+}
+
+static void wf_w5b_pump_station(WIFI_RUN_CTX *c)
+{
+    uint32_t i;
+
+    for (i = 0u; i < 16u; ++i) {
+        if (!wf_w4_station_pump(c)) {
+            if (c->w4.submitted_cmd != 0u) {
+                wf_logf("mtkwifi: W5B station pump failed phase=%u",
+                        c->w4.sta.status.phase);
+            }
+            break;
+        }
+        if (c->w4.submitted_cmd == 0u) break;
+    }
+}
+
+static void wf_w5b_station_reset(PMTK_WIFI_DEVICE dev, uint32_t reason,
+                                 int voluntary)
+{
+    WIFI_RUN_CTX *c = &dev->Run;
+    WIFI_W4_STATE *w = &c->w4;
+    WF4_STATION *s = &w->sta;
+    uint32_t i;
+
+    if (s->io.command != NULL) {
+        if (voluntary &&
+            s->status.phase >= WF4_PHASE_ASSOC &&
+            s->status.phase <= WF4_PHASE_RUN) {
+            wf4_station_disconnect_reason(s, 0, reason ? reason : 3u);
+        } else if (s->status.phase != WF4_PHASE_DOWN &&
+                   s->status.phase != WF4_PHASE_FAILED) {
+            wf4_station_disconnect_reason(s, -1, reason ? reason : 3u);
+        }
+        for (i = 0u; i < 260u &&
+             s->status.phase == WF4_PHASE_DISCONNECTING; ++i) {
+            int activity = 0;
+            wf_w5b_pump_station(c);
+            (void)wf_w4_poll_rx(c, 16u, &activity);
+            w->now_us += 1000ULL;
+            wf4_station_tick(s, w->now_us);
+            wf_delay_us(1000u);
+        }
+        if (s->status.phase == WF4_PHASE_DISCONNECTING) {
+            uint64_t deadline = s->deadline != 0u ?
+                s->deadline : (w->now_us + 300000ULL);
+            wf4_station_tick(s, deadline);
+        }
+        for (i = 0u; i < 20u; ++i) {
+            int activity = 0;
+            wf_w5b_pump_station(c);
+            (void)wf_w4_poll_rx(c, 16u, &activity);
+            w->now_us += 1000ULL;
+            wf_delay_us(1000u);
+        }
+        wf4_station_clear_secrets(s);
+        if (c->w4res != NULL) wf_w4_fill_station_result(c);
+        wf_zero(s, (uint32_t)sizeof(*s));
+        w->submitted_cmd = 0u;
+        w->station_started = 0u;
+    }
+    dev->W5B.StationActive = 0;
+    dev->W5B.LinkPhase = 0;
+    dev->W5B.Authorized = 0;
+}
+
+static void wf_w5b_send_key_cmd(PMTK_WIFI_DEVICE dev, uint32_t cmd,
+                                int delete_key)
+{
+    WIFI_RUN_CTX *c = &dev->Run;
+    WIFI_W4_STATE *w = &c->w4;
+    WF4_STATION *s = &w->sta;
+    uint8_t *pkt = c->w2.scratch;
+    uint32_t seq = w->aux_seq++ & 255u;
+    uint32_t used = 0u;
+
+    if (pkt == NULL) return;
+    if (wf4_build_command(s, cmd, seq, pkt, 2048u, &used) != 0u) {
+        wf_logf("mtkwifi: W5B key cmd build failed cmd=%u", cmd);
+        return;
+    }
+    if (delete_key) {
+        pkt[64] = 0u;
+        pkt[64u + 13u] = 0u;
+        wf_zero(pkt + 64u + 16u, 48u);
+    }
+    if (!wf_w2_tx15_send(c, pkt, used, NULL)) {
+        wf_logf("mtkwifi: W5B key cmd TX failed cmd=%u seq=%u",
+                cmd, seq);
+    }
+}
+
+static int wf_w5b_connect_core(PMTK_WIFI_DEVICE dev,
+                               const MTK_WIFI_W5B_CONNECT_REQUEST *req,
+                               MTK_WIFI_W5B_CONNECT_RESULT *res)
+{
+    WIFI_RUN_CTX *c;
+    WIFI_W4_STATE *w;
+    WF4_STATION *s;
+    WF4_JOIN join;
+    WF4_IO io;
+    WF4_BSS *ap;
+    uint8_t mac[6];
+    uint32_t lo, hi;
+    uint32_t ie_len, at, i;
+    uint32_t elapsed = 0u;
+    int e;
+    static const uint8_t rsn_psk_ccmp[22] = {
+        0x30u, 20u, 0x01u, 0x00u,
+        0x00u, 0x0Fu, 0xACu, 0x04u,
+        0x01u, 0x00u, 0x00u, 0x0Fu, 0xACu, 0x04u,
+        0x01u, 0x00u, 0x00u, 0x0Fu, 0xACu, 0x02u,
+        0x00u, 0x00u
+    };
+
+    if (dev == NULL || req == NULL || res == NULL) return 0;
+    wf_zero(res, sizeof(*res));
+    wf_copy(res->bssid, req->bssid, 6u);
+    if (req->ssid_len != 0u && req->ssid_len <= 32u) {
+        res->auth_upper = req->auth_upper;
+        res->channel = req->channel;
+        res->band = req->band;
+        res->rssi = req->rssi;
+    }
+    if (req->body != NULL && req->body_len != 0u &&
+        req->body_len <= MTK_WIFI_W5B_BODY_MAX) {
+        res->beacon_body_len = req->body_len;
+        wf_copy(res->beacon_body, req->body, req->body_len);
+    }
+    if (dev->W5B.Active == 0 || dev->W5B.BootOk == 0 ||
+        req->ssid_len == 0u || req->ssid_len > 32u ||
+        req->body == NULL || req->body_len < 14u ||
+        req->body_len > MTK_WIFI_W5B_BODY_MAX ||
+        req->channel == 0u ||
+        (req->band != 1u && req->band != 2u) ||
+        (req->auth_upper != 0u && req->auth_upper != 8u)) {
+        wf_logf("mtkwifi: W5B connect rejected: invalid request active=%u boot=%u ssid_len=%u body=%u ch=%u band=%u auth=%u",
+                dev->W5B.Active, dev->W5B.BootOk, req->ssid_len,
+                req->body_len, req->channel, req->band, req->auth_upper);
+        return 0;
+    }
+    c = &dev->Run;
+    w = &c->w4;
+    s = &w->sta;
+    if (!wf_w5b_alloc_rings(dev)) return 0;
+    if (dev->W5B.StationActive != 0 || s->io.command != NULL) {
+        wf_w5b_station_reset(dev, 3u, 1);
+    }
+    wf_w5b_flush_rings(dev);
+    dev->W5B.DisconnectPending = 0;
+    dev->W5B.DefaultKeyId = 0u;
+    dev->W5B.DefaultKeySet = 0u;
+
+    w->now_us = 1000000ULL;
+    w->next_own_us = 0u;
+    w->aux_seq = (c->w3.seq + 0x40u) & 255u;
+    w->station_phase_logged = 0xFFFFFFFFu;
+    w->logged_m1 = w->logged_m2 = w->logged_m3 = w->logged_m4 = 0u;
+    w->logged_tx_done = 0u;
+    w->logged_error = 0u;
+    w->logged_cmds = 0u;
+    w->logged_mgmt = 0u;
+    w->submitted_cmd = 0u;
+    w->station_started = 0u;
+    w->station_cleanup_ok = 1u;
+    w->cleanup_command_error = 0u;
+    w->data_rx_logged = 0u;
+    w->data_tx_logged = 0u;
+    w->pair_key_cmds = 0u;
+    w->group_key_cmds = 0u;
+    w->port_open_cmds = 0u;
+    w->key_failures = 0u;
+    if (w->rng_state == 0u) {
+        LARGE_INTEGER perf = KeQueryPerformanceCounter(NULL);
+        w->rng_state = (uint32_t)perf.LowPart ^ (uint32_t)perf.HighPart ^
+                       (uint32_t)(uintptr_t)dev ^
+                       (++dev->W4Seed) ^ 0xA5C31E7Bu;
+        if (w->rng_state == 0u) w->rng_state = 0x9E3779B9u;
+    }
+
+    ap = &w->candidate;
+    wf_zero(ap, (uint32_t)sizeof(*ap));
+    ap->channel = req->channel;
+    ap->ssid_len = req->ssid_len;
+    wf_copy(ap->ssid, req->ssid, req->ssid_len);
+    wf_copy(ap->bssid, req->bssid, 6u);
+    ap->rssi = req->rssi;
+    ap->capability = (uint16_t)wf_w2_le16(req->body + 10u);
+    ap->interval = (uint16_t)wf_w2_le16(req->body + 8u);
+    ie_len = req->body_len - 12u;
+    if (ie_len > WF4_IE_MAX) ie_len = WF4_IE_MAX;
+    ap->ie_len = ie_len;
+    if (ie_len != 0u) wf_copy(ap->ies, req->body + 12u, ie_len);
+    for (at = 0u; at + 2u <= ap->ie_len;) {
+        uint32_t id = ap->ies[at];
+        uint32_t len = ap->ies[at + 1u];
+        if (len > ap->ie_len - at - 2u) break;
+        if (id == 1u || id == 50u) {
+            for (i = 0u; i < len && ap->rate_count < 15u; ++i) {
+                ap->rates[ap->rate_count++] =
+                    (uint8_t)(ap->ies[at + 2u + i] & 0x7Fu);
+            }
+        }
+        at += len + 2u;
+    }
+
+    wf_zero(&join, (uint32_t)sizeof(join));
+    join.ssid_len = req->ssid_len;
+    wf_copy(join.ssid, req->ssid, req->ssid_len);
+    wf_copy(join.bssid, req->bssid, 6u);
+    join.auth_upper = req->auth_upper != 0u ? 8u : 0u;
+    if (join.auth_upper != 0u) {
+        if (req->unicast_cipher != 1u || req->multicast_cipher != 1u) {
+            wf_logf("mtkwifi: W5B connect rejected: WPA2 requires CCMP u=%u m=%u",
+                    req->unicast_cipher, req->multicast_cipher);
+            goto fail_no_station;
+        }
+        join.host_supplicant = 1u;
+        join.pmk_len = 0u;
+        join.rsn_len = (uint32_t)sizeof(rsn_psk_ccmp);
+        wf_copy(join.rsn, rsn_psk_ccmp, join.rsn_len);
+        if (wf4_rsn_check(join.rsn, join.rsn_len, 1) != 0) {
+            goto fail_no_station;
+        }
+    } else if (req->unicast_cipher != 0u || req->multicast_cipher != 0u) {
+        wf_logf("mtkwifi: W5B connect rejected: open network cipher u=%u m=%u",
+                req->unicast_cipher, req->multicast_cipher);
+        goto fail_no_station;
+    }
+
+    lo = c->w2res->wifi_mac_lo;
+    hi = c->w2res->wifi_mac_hi;
+    mac[0] = (uint8_t)(lo & 0xFFu);
+    mac[1] = (uint8_t)((lo >> 8) & 0xFFu);
+    mac[2] = (uint8_t)((lo >> 16) & 0xFFu);
+    mac[3] = (uint8_t)((lo >> 24) & 0xFFu);
+    mac[4] = (uint8_t)(hi & 0xFFu);
+    mac[5] = (uint8_t)((hi >> 8) & 0xFFu);
+
+    io.context = c;
+    io.command = wf_w4_station_command;
+    io.transmit = wf_w4_station_transmit;
+    io.random = wf_w4_station_random;
+    io.notify = wf_w4_station_notify;
+    io.ethernet = wf_w4_station_ethernet;
+
+    e = wf4_station_begin_soc7(s, &io, mac, &join, ap, w->now_us);
+    {
+        uint32_t join_auth = join.auth_upper;
+        uint32_t join_host = join.host_supplicant;
+        wf_w4_secure_zero(&join, (uint32_t)sizeof(join));
+        if (e != 0) {
+            res->status_code = s->assoc_status_code;
+            wf_logf("mtkwifi: W5B station begin failed rc=%d phase=%u",
+                    e, s->status.phase);
+            goto fail_station;
+        }
+        w->station_started = 1u;
+        wf_logf("mtkwifi: W5B station begin ok ssid_len=%u auth_upper=%u host_sup=%u ch=%u band=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x",
+                req->ssid_len, join_auth, join_host,
+                ap->channel, req->band,
+                (uint32_t)req->bssid[0], (uint32_t)req->bssid[1],
+                (uint32_t)req->bssid[2], (uint32_t)req->bssid[3],
+                (uint32_t)req->bssid[4], (uint32_t)req->bssid[5]);
+    }
+
+    while (elapsed < 8000u) {
+        int activity = 0;
+        wf_w5b_pump_station(c);
+        if (wf_w4_poll_rx(c, 32u, &activity) < 0) {
+            wf_logf("mtkwifi: W5B connect RX poll failed elapsed=%u",
+                    elapsed);
+            wf4_station_disconnect_reason(s, -1, 3u);
+            break;
+        }
+        wf4_station_tick(s, w->now_us);
+        w->now_us += 1000ULL;
+        if ((s->status.phase == WF4_PHASE_KEYS &&
+             s->join.host_supplicant != 0u) ||
+            (s->status.phase == WF4_PHASE_RUN &&
+             s->status.result == 1u) ||
+            s->status.phase == WF4_PHASE_FAILED ||
+            s->status.phase == WF4_PHASE_DOWN) {
+            break;
+        }
+        wf_delay_us(1000u);
+        elapsed++;
+    }
+
+    if ((s->status.phase == WF4_PHASE_KEYS &&
+         s->join.host_supplicant != 0u) ||
+        (s->status.phase == WF4_PHASE_RUN &&
+         s->status.result == 1u)) {
+        uint32_t n;
+        res->success = 1u;
+        res->phase = (s->status.phase == WF4_PHASE_RUN) ? 2u : 1u;
+        res->authorized = (res->phase == 2u) ? 1u : 0u;
+        res->status_code = s->assoc_status_code;
+        wf_copy(res->bssid, s->ap.bssid, 6u);
+        res->channel = s->ap.channel;
+        res->band = req->band;
+        res->rssi = s->status.rssi;
+        res->auth_upper = req->auth_upper;
+        n = s->assoc_req_len;
+        if (n > MTK_WIFI_W5B_ASSOC_MAX) n = MTK_WIFI_W5B_ASSOC_MAX;
+        res->assoc_req_len = n;
+        if (n != 0u) wf_copy(res->assoc_req, s->assoc_req, n);
+        n = s->assoc_rsp_len;
+        if (n > MTK_WIFI_W5B_ASSOC_MAX) n = MTK_WIFI_W5B_ASSOC_MAX;
+        res->assoc_rsp_len = n;
+        if (n != 0u) wf_copy(res->assoc_rsp, s->assoc_rsp, n);
+        res->beacon_body_len = req->body_len;
+        wf_copy(res->beacon_body, req->body, req->body_len);
+        wf_copy(dev->W5B.ConnBssid, s->ap.bssid, 6u);
+        dev->W5B.ConnChannel = s->ap.channel;
+        dev->W5B.ConnBand = req->band;
+        dev->W5B.ConnRssi = s->status.rssi;
+        dev->W5B.ConnAuthUpper = req->auth_upper;
+        dev->W5B.StationActive = 1;
+        dev->W5B.LinkPhase = (LONG)res->phase;
+        dev->W5B.Authorized = (LONG)res->authorized;
+        wf_logf("mtkwifi: W5B connect ok ssid_len=%u auth=%u phase=%u ch=%u band=%u rssi=%d aid=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x assoc_req=%u assoc_rsp=%u code=%u elapsed=%u",
+                req->ssid_len, req->auth_upper, res->phase,
+                res->channel, res->band, res->rssi, s->status.aid,
+                (uint32_t)res->bssid[0], (uint32_t)res->bssid[1],
+                (uint32_t)res->bssid[2], (uint32_t)res->bssid[3],
+                (uint32_t)res->bssid[4], (uint32_t)res->bssid[5],
+                res->assoc_req_len, res->assoc_rsp_len,
+                res->status_code, elapsed);
+        return 1;
+    }
+
+    res->status_code = s->assoc_status_code;
+    wf_logf("mtkwifi: W5B connect failed phase=%u result=%u error=%d code=%u elapsed=%u",
+            s->status.phase, s->status.result, s->status.error,
+            s->assoc_status_code, elapsed);
+fail_station:
+    wf_w5b_station_reset(dev, 3u, 0);
+    wf_w5b_flush_rings(dev);
+    dev->W5B.DisconnectPending = 0;
+    return 0;
+
+fail_no_station:
+    wf_w5b_station_reset(dev, 3u, 0);
+    wf_w5b_flush_rings(dev);
+    return 0;
+}
+
+static int wf_w5b_service_core(PMTK_WIFI_DEVICE dev)
+{
+    WIFI_RUN_CTX *c;
+    WIFI_W4_STATE *w;
+    WF4_STATION *s;
+    int activity = 0;
+
+    if (dev == NULL || dev->W5B.Active == 0 || dev->W5B.BootOk == 0 ||
+        dev->W5B.StationActive == 0) {
+        return 0;
+    }
+    c = &dev->Run;
+    w = &c->w4;
+    s = &w->sta;
+    if (s->io.command == NULL) {
+        dev->W5B.StationActive = 0;
+        dev->W5B.LinkPhase = 0;
+        dev->W5B.Authorized = 0;
+        return 0;
+    }
+    wf_w5b_pump_station(c);
+    if (wf_w4_poll_rx(c, 32u, &activity) < 0) {
+        dev->W5B.ServiceErrors++;
+    }
+    wf_w5b_drain_tx(dev);
+    wf4_station_tick(s, w->now_us);
+    w->now_us += 1000ULL;
+
+    if (s->status.phase == WF4_PHASE_FAILED ||
+        s->status.phase == WF4_PHASE_DOWN) {
+        wf_copy(dev->W5B.DiscBssid, dev->W5B.ConnBssid, 6u);
+        dev->W5B.DiscIsDeauth = s->disconnect_is_deauth ? 1u : 0u;
+        dev->W5B.DiscByPeer = s->disconnect_by_peer ? 1u : 0u;
+        dev->W5B.DiscReason = s->disconnect_reason;
+        dev->W5B.DiscStatusCode = s->assoc_status_code;
+        dev->W5B.DisconnectPending = 1;
+        wf_logf("mtkwifi: W5B link lost by_peer=%u deauth=%u reason=%u status_code=%u phase=%u",
+                dev->W5B.DiscByPeer, dev->W5B.DiscIsDeauth,
+                dev->W5B.DiscReason, dev->W5B.DiscStatusCode,
+                s->status.phase);
+        wf_w5b_station_reset(dev, 0u, 0);
+        wf_w5b_flush_rings(dev);
+        return 1;
+    }
+    if (s->status.phase == WF4_PHASE_RUN && dev->W5B.LinkPhase != 2) {
+        dev->W5B.Authorized = 1;
+        dev->W5B.LinkPhase = 2;
+        wf_logf("mtkwifi: W5B link authorized ch=%u aid=%u tx0_sent=%u",
+                s->status.channel, s->status.aid, w->tx0_sent);
+    }
+    return 1;
+}
+
+static int wf_w5b_disconnect_core(PMTK_WIFI_DEVICE dev, uint32_t reason)
+{
+    if (dev == NULL) return 1;
+    if (dev->W5B.Active == 0 || dev->W5B.BootOk == 0) return 1;
+    wf_logf("mtkwifi: W5B disconnect reason=%u active=%u phase=%u",
+            reason, dev->W5B.StationActive, dev->W5B.LinkPhase);
+    if (dev->W5B.StationActive != 0 ||
+        dev->Run.w4.sta.io.command != NULL) {
+        wf_w5b_station_reset(dev, reason ? reason : 3u, 1);
+    }
+    dev->W5B.DisconnectPending = 0;
+    wf_w5b_flush_rings(dev);
+    return 1;
+}
+
+static int wf_w5b_install_key_core(PMTK_WIFI_DEVICE dev, int pairwise,
+                                   uint32_t key_index, const uint8_t key[16],
+                                   const uint8_t rsc[8])
+{
+    WIFI_RUN_CTX *c;
+    WF4_STATION *s;
+    int rc;
+
+    if (dev == NULL || key == NULL || dev->W5B.Active == 0 ||
+        dev->W5B.BootOk == 0 || dev->W5B.StationActive == 0) {
+        return -1;
+    }
+    c = &dev->Run;
+    s = &c->w4.sta;
+    if (s->join.host_supplicant == 0u ||
+        s->status.phase < WF4_PHASE_KEYS ||
+        s->status.phase > WF4_PHASE_RUN) {
+        wf_logf("mtkwifi: W5B key install rejected phase=%u host_sup=%u",
+                s->status.phase, s->join.host_supplicant);
+        return -1;
+    }
+    if (pairwise) {
+        rc = wf4_station_host_set_pairwise(s, key);
+    } else {
+        static const uint8_t zero_rsc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        rc = wf4_station_host_set_group(s, key, key_index,
+                                        rsc != NULL ? rsc : zero_rsc);
+        if (rc == 0 && s->status.phase == WF4_PHASE_KEYS &&
+            dev->W5B.DefaultKeySet != 0u) {
+            s->gtk_index = dev->W5B.DefaultKeyId & 3u;
+        }
+    }
+    if (rc != 0) return -1;
+    wf_logf("mtkwifi: W5B key stage %s id=%u phase=%u pair=%u group=%u",
+            pairwise ? "pairwise" : "group", key_index, s->status.phase,
+            s->host_pair_key, s->host_group_key);
+    if (s->status.phase == WF4_PHASE_KEYS) {
+        rc = wf4_station_host_commit_keys(s);
+        if (rc < 0) return -1;
+        if (s->status.phase != WF4_PHASE_KEYS) {
+            wf_w5b_pump_station(c);
+            if (s->status.phase == WF4_PHASE_RUN) {
+                dev->W5B.Authorized = 1;
+                dev->W5B.LinkPhase = 2;
+                wf_logf("mtkwifi: W5B keys installed -> RUN ch=%u aid=%u",
+                        s->status.channel, s->status.aid);
+            } else {
+                wf_logf("mtkwifi: W5B key commit failed phase=%u err=%d",
+                        s->status.phase, s->status.error);
+                return -1;
+            }
+        }
+    } else if (s->status.phase == WF4_PHASE_RUN) {
+        wf_w5b_send_key_cmd(dev, pairwise ? WF4_CMD_PAIRWISE_KEY :
+                                            WF4_CMD_GROUP_KEY, 0);
+    }
+    return 0;
+}
+
+static int wf_w5b_delete_key_core(PMTK_WIFI_DEVICE dev, int pairwise,
+                                  uint32_t key_index)
+{
+    WIFI_RUN_CTX *c;
+    WF4_STATION *s;
+
+    if (dev == NULL || dev->W5B.Active == 0 ||
+        dev->W5B.BootOk == 0 || dev->W5B.StationActive == 0) {
+        return -1;
+    }
+    c = &dev->Run;
+    s = &c->w4.sta;
+    if (s->join.host_supplicant == 0u) return -1;
+    wf_logf("mtkwifi: W5B key delete %s id=%u phase=%u",
+            pairwise ? "pairwise" : "group", key_index, s->status.phase);
+    wf_w5b_send_key_cmd(dev, pairwise ? WF4_CMD_PAIRWISE_KEY :
+                                        WF4_CMD_GROUP_KEY, 1);
+    if (pairwise) {
+        wf_zero(s->ptk + 32u, 16u);
+        s->host_pair_key = 0u;
+    } else {
+        wf_zero(s->gtk, 16u);
+        s->host_group_key = 0u;
+    }
+    return 0;
+}
+
+static int wf_w5b_set_default_key_core(PMTK_WIFI_DEVICE dev, uint32_t key_index)
+{
+    WIFI_RUN_CTX *c;
+    WF4_STATION *s;
+
+    if (dev == NULL || dev->W5B.Active == 0 ||
+        dev->W5B.BootOk == 0 || dev->W5B.StationActive == 0) {
+        return -1;
+    }
+    c = &dev->Run;
+    s = &c->w4.sta;
+    if (s->join.host_supplicant == 0u) return -1;
+    {
+        uint32_t old_id = s->gtk_index;
+        uint32_t new_id = key_index & 3u;
+        dev->W5B.DefaultKeyId = new_id;
+        dev->W5B.DefaultKeySet = 1u;
+        s->gtk_index = new_id;
+        wf_logf("mtkwifi: W5B default key id=%u old=%u phase=%u",
+                new_id, old_id, s->status.phase);
+        if (s->host_group_key != 0u && s->status.phase == WF4_PHASE_RUN &&
+            old_id != new_id) {
+            wf_w5b_send_key_cmd(dev, WF4_CMD_GROUP_KEY, 0);
+        }
+    }
+    return 0;
+}
+
+uint32_t mtk_wifi_core_w5b_tx_room(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    KIRQL irql;
+    uint32_t room = 0u;
+
+    if (dev == NULL || dev->W5B.TxSlots == NULL) return 0;
+    irql = KeAcquireSpinLockRaiseToDpc(&dev->W5B.DataLock);
+    if (dev->W5B.TxCount < MTK_WIFI_W5B_TX_SLOTS) {
+        room = MTK_WIFI_W5B_TX_SLOTS - dev->W5B.TxCount;
+    }
+    KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+    return room;
+}
+
+int mtk_wifi_core_w5b_tx_enqueue(const uint8_t *eth, uint32_t length)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    KIRQL irql;
+    int rc = -1;
+
+    if (dev == NULL || eth == NULL || length < 14u || length > 1514u) {
+        return -1;
+    }
+    irql = KeAcquireSpinLockRaiseToDpc(&dev->W5B.DataLock);
+    if (dev->W5B.TxSlots != NULL &&
+        dev->W5B.StationActive != 0 &&
+        dev->W5B.TxCount < MTK_WIFI_W5B_TX_SLOTS) {
+        WF_W5B_FRAME *slot = &dev->W5B.TxSlots[dev->W5B.TxHead];
+        slot->len = length;
+        wf_copy(slot->data, eth, length);
+        dev->W5B.TxHead = (dev->W5B.TxHead + 1u) % MTK_WIFI_W5B_TX_SLOTS;
+        dev->W5B.TxCount++;
+        rc = 0;
+    } else {
+        dev->W5B.TxDropped++;
+        rc = -16;
+    }
+    KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+    return rc;
+}
+
+uint32_t mtk_wifi_core_w5b_rx_count(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    KIRQL irql;
+    uint32_t n;
+
+    if (dev == NULL) return 0u;
+    irql = KeAcquireSpinLockRaiseToDpc(&dev->W5B.DataLock);
+    n = dev->W5B.RxCount;
+    KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+    return n;
+}
+
+int mtk_wifi_core_w5b_rx_pop(uint8_t *eth, uint32_t cap, uint32_t *length)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    KIRQL irql;
+    uint32_t len;
+
+    if (dev == NULL || eth == NULL || length == NULL) return 0;
+    irql = KeAcquireSpinLockRaiseToDpc(&dev->W5B.DataLock);
+    if (dev->W5B.RxSlots == NULL || dev->W5B.RxCount == 0u) {
+        KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+        return 0;
+    }
+    len = dev->W5B.RxSlots[dev->W5B.RxTail].len;
+    if (len > cap || len > MTK_WIFI_W5B_FRAME_MAX) {
+        dev->W5B.RxTail = (dev->W5B.RxTail + 1u) % MTK_WIFI_W5B_RX_SLOTS;
+        dev->W5B.RxCount--;
+        KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+        return 0;
+    }
+    wf_copy(eth, dev->W5B.RxSlots[dev->W5B.RxTail].data, len);
+    dev->W5B.RxTail = (dev->W5B.RxTail + 1u) % MTK_WIFI_W5B_RX_SLOTS;
+    dev->W5B.RxCount--;
+    KeReleaseSpinLock(&dev->W5B.DataLock, irql);
+    *length = len;
+    return 1;
+}
+
+static int wf_w5b_api_enter(PMTK_WIFI_DEVICE dev)
+{
+    if (dev == NULL) return 0;
+    if (__sync_val_compare_and_swap(&dev->Busy, 0, 1) != 0) return 0;
+    return 1;
+}
+
+static void wf_w5b_api_leave(PMTK_WIFI_DEVICE dev)
+{
+    if (dev != NULL) __sync_lock_release(&dev->Busy);
+}
+
+int mtk_wifi_core_w5b_connect(const MTK_WIFI_W5B_CONNECT_REQUEST *req,
+                              MTK_WIFI_W5B_CONNECT_RESULT *res)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    int ok;
+
+    if (dev == NULL || req == NULL || res == NULL) return 0;
+    if (!wf_w5b_api_enter(dev)) {
+        wf_zero(res, sizeof(*res));
+        return 0;
+    }
+    ok = wf_w5b_connect_core(dev, req, res);
+    wf_w5b_api_leave(dev);
+    return ok;
+}
+
+int mtk_wifi_core_w5b_disconnect(uint32_t reason)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    int ok;
+
+    if (dev == NULL) return 0;
+    if (!wf_w5b_api_enter(dev)) return 0;
+    ok = wf_w5b_disconnect_core(dev, reason);
+    wf_w5b_api_leave(dev);
+    return ok;
+}
+
+int mtk_wifi_core_w5b_link_phase(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    if (dev == NULL || dev->W5B.StationActive == 0) return 0;
+    return (int)dev->W5B.LinkPhase;
+}
+
+int mtk_wifi_core_w5b_service(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    if (dev == NULL || dev->Busy != 0) return 0;
+    return wf_w5b_service_core(dev);
+}
+
+int mtk_wifi_core_w5b_take_disconnect(MTK_WIFI_W5B_DISCONNECT_EVENT *ev)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    if (dev == NULL || ev == NULL || dev->W5B.DisconnectPending == 0) {
+        return 0;
+    }
+    wf_zero(ev, sizeof(*ev));
+    wf_copy(ev->bssid, dev->W5B.DiscBssid, 6u);
+    ev->is_deauth = dev->W5B.DiscIsDeauth;
+    ev->by_peer = dev->W5B.DiscByPeer;
+    ev->reason = dev->W5B.DiscReason;
+    ev->status_code = dev->W5B.DiscStatusCode;
+    dev->W5B.DisconnectPending = 0;
+    return 1;
+}
+
+int mtk_wifi_core_w5b_install_key(int pairwise, uint32_t key_index,
+                                  const uint8_t key[16], const uint8_t rsc[8])
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    int rc;
+    if (dev == NULL || !wf_w5b_api_enter(dev)) return -1;
+    rc = wf_w5b_install_key_core(dev, pairwise, key_index, key, rsc);
+    wf_w5b_api_leave(dev);
+    return rc;
+}
+
+int mtk_wifi_core_w5b_delete_key(int pairwise, uint32_t key_index)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    int rc;
+    if (dev == NULL || !wf_w5b_api_enter(dev)) return -1;
+    rc = wf_w5b_delete_key_core(dev, pairwise, key_index);
+    wf_w5b_api_leave(dev);
+    return rc;
+}
+
+int mtk_wifi_core_w5b_set_default_key(uint32_t key_index)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    int rc;
+    if (dev == NULL || !wf_w5b_api_enter(dev)) return -1;
+    rc = wf_w5b_set_default_key_core(dev, key_index);
+    wf_w5b_api_leave(dev);
+    return rc;
+}
+
 static void wf_w5b_cleanup_hw(PMTK_WIFI_DEVICE dev)
 {
     WIFI_RUN_CTX *c = &dev->Run;
@@ -9204,6 +10101,10 @@ static void wf_w5b_cleanup_hw(PMTK_WIFI_DEVICE dev)
     MTK_WIFI_W2_RESULT *w2 = &w3->w2;
     int pinmux_ok = 1;
 
+    if (dev->W5B.StationActive != 0 ||
+        dev->Run.w4.sta.io.command != NULL) {
+        wf_w5b_station_reset(dev, 3u, 1);
+    }
     dev->W5B.Active = 0;
     dev->W5B.BootOk = 0;
     dev->W5B.ScanAbort = 1;
@@ -9224,6 +10125,13 @@ static void wf_w5b_cleanup_hw(PMTK_WIFI_DEVICE dev)
     dev->W5B.LastScanOk = 0;
     dev->W5B.LastScanAborted = 0;
     dev->W5B.BssCount = 0;
+    dev->W5B.StationActive = 0;
+    dev->W5B.LinkPhase = 0;
+    dev->W5B.Authorized = 0;
+    dev->W5B.DisconnectPending = 0;
+    dev->W5B.DefaultKeyId = 0u;
+    dev->W5B.DefaultKeySet = 0u;
+    wf_w5b_free_rings(dev);
 }
 
 int mtk_wifi_core_w5b_start(void)
@@ -9851,6 +10759,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     wf_zero(dev, sizeof(*dev));
     dev->W3FemProfile = MTK_WIFI_W3_FEM_DEFAULT;
     KeInitializeSpinLock(&dev->W5.TxLock);
+    KeInitializeSpinLock(&dev->W5B.DataLock);
     KeInitializeEvent(&dev->W5.WakeEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&dev->W5.ExitEvent, NotificationEvent, FALSE);
 

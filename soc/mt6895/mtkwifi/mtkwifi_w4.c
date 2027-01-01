@@ -760,6 +760,9 @@ void wf4_station_clear_secrets(WF4_STATION *s)
     s->saved_bytes = 0u;
     s->keys_installed = 0u;
     s->handshake = 0u;
+    s->host_pair_key = 0u;
+    s->host_group_key = 0u;
+    s->host_keys_committed = 0u;
 }
 
 static int wf4_disconnect_finish(WF4_STATION *s, int error)
@@ -793,7 +796,8 @@ static int wf4_disconnect_finish(WF4_STATION *s, int error)
     return error;
 }
 
-void wf4_station_disconnect(WF4_STATION *s, int error)
+void wf4_station_disconnect_reason(WF4_STATION *s, int error,
+                                    uint32_t reason)
 {
     uint8_t p[26];
     if (s == NULL || s->io.command == NULL) return;
@@ -801,7 +805,8 @@ void wf4_station_disconnect(WF4_STATION *s, int error)
     if (!error && s->status.phase >= WF4_PHASE_ASSOC &&
         s->status.phase <= WF4_PHASE_RUN) {
         wf4_header(s, p, 0xC0u);
-        wf4_put16_le(p + 24u, 3u);
+        wf4_put16_le(p + 24u, reason & 0xFFFFu);
+        s->disconnect_reason = reason;
         s->status.voluntary = 1u;
         s->status.phase = WF4_PHASE_DISCONNECTING;
         s->pending = 0u;
@@ -811,6 +816,11 @@ void wf4_station_disconnect(WF4_STATION *s, int error)
         return;
     }
     (void)wf4_disconnect_finish(s, error);
+}
+
+void wf4_station_disconnect(WF4_STATION *s, int error)
+{
+    wf4_station_disconnect_reason(s, error, 3u);
 }
 
 static int wf4_fail(WF4_STATION *s, int error, uint32_t result)
@@ -902,6 +912,14 @@ static int wf4_associate(WF4_STATION *s)
     if (n + s->join.rsn_len > sizeof(p)) return wf4_fail(s, -1, 14u);
     wf4_memcpy(p + n, s->join.rsn, s->join.rsn_len);
     n += s->join.rsn_len;
+    {
+        uint32_t blen = (n > 24u) ? (n - 24u) : 0u;
+        if (blen > sizeof(s->assoc_req)) blen = sizeof(s->assoc_req);
+        s->assoc_req_len = blen;
+        if (blen != 0u) wf4_memcpy(s->assoc_req, p + 24u, blen);
+    }
+    s->assoc_rsp_len = 0u;
+    s->assoc_status_code = 0u;
     s->status.phase = WF4_PHASE_ASSOC;
     s->deadline = s->now + 1000000u;
     wf4_notify(s);
@@ -913,7 +931,8 @@ static int wf4_connected(WF4_STATION *s)
     if (s->join.auth_upper != 0u) {
         s->status.phase = WF4_PHASE_KEYS;
         s->handshake = 1u;
-        s->deadline = s->now + 10000000u;
+        s->deadline = s->now +
+            (s->join.host_supplicant != 0u ? 15000000u : 10000000u);
         wf4_notify(s);
         return 0;
     }
@@ -966,7 +985,9 @@ int wf4_station_begin_soc7(WF4_STATION *s, const WF4_IO *io,
         return -4;
     }
     if (j->auth_upper != 0u) {
-        if (j->pmk_len != 32u ||
+        if ((j->host_supplicant == 0u && j->pmk_len != 32u) ||
+            (j->host_supplicant != 0u &&
+             !(j->pmk_len == 0u || j->pmk_len == 32u)) ||
             wf4_rsn_check(j->rsn, j->rsn_len, 1) != 0) {
             return -4;
         }
@@ -1327,13 +1348,25 @@ int wf4_station_receive_parsed(WF4_STATION *s, const WF4_RX_PACKET *packet,
                 wf4_le16(p + 26u) != 2u) {
                 return -4;
             }
-            if (wf4_le16(p + 28u) != 0u) return wf4_fail(s, -7, 6u);
+            if (wf4_le16(p + 28u) != 0u) {
+                s->assoc_status_code = wf4_le16(p + 28u);
+                return wf4_fail(s, -7, 6u);
+            }
+            s->assoc_status_code = 0u;
             return wf4_associate(s);
         }
         if (type == 0x10u && s->status.phase == WF4_PHASE_ASSOC &&
             s->pending == 0u) {
+            uint32_t blen;
+            uint32_t sc;
             if (n < 30u) return -4;
-            if (wf4_le16(p + 26u) != 0u) return wf4_fail(s, -7, 5u);
+            sc = wf4_le16(p + 26u);
+            s->assoc_status_code = sc;
+            blen = n - 24u;
+            if (blen > sizeof(s->assoc_rsp)) blen = sizeof(s->assoc_rsp);
+            s->assoc_rsp_len = blen;
+            wf4_memcpy(s->assoc_rsp, p + 24u, blen);
+            if (sc != 0u) return wf4_fail(s, -7, 5u);
             s->status.aid = wf4_le16(p + 28u) & 0x3FFFu;
             if (s->status.aid == 0u || s->status.aid > 2007u) {
                 return wf4_fail(s, -4, 5u);
@@ -1341,6 +1374,10 @@ int wf4_station_receive_parsed(WF4_STATION *s, const WF4_RX_PACKET *packet,
             return wf4_command(s, WF4_CMD_PEER_ASSOC);
         }
         if ((type == 0xC0u || type == 0xA0u) && n >= 26u) {
+            s->disconnect_by_peer = 1u;
+            s->disconnect_is_deauth = (type == 0xC0u) ? 1u : 0u;
+            s->disconnect_reason = wf4_le16(p + 24u);
+            s->assoc_status_code = s->disconnect_reason;
             return wf4_fail(s, -7, 2u);
         }
         return 1;
@@ -1398,6 +1435,15 @@ int wf4_station_receive_parsed(WF4_STATION *s, const WF4_RX_PACKET *packet,
     if (ethertype == 0x888Eu) {
         int e;
         if (!wf4_equal(p + 6u, s->ap.bssid, 6u)) return 1;
+        if (s->join.host_supplicant != 0u) {
+            if (s->status.phase >= WF4_PHASE_AUTH &&
+                s->status.phase < WF4_PHASE_FAILED &&
+                s->io.ethernet != NULL) {
+                s->io.ethernet(s->io.context, p, n);
+                return 0;
+            }
+            return 1;
+        }
         e = wf4_eapol(s, p + 14u, n - 14u);
         if (e != 0) s->status.rejected++;
         return e;
@@ -1452,15 +1498,81 @@ int wf4_station_receive_raw(WF4_STATION *s, const uint8_t *data,
 int wf4_station_output(WF4_STATION *s, const void *frame, uint32_t bytes)
 {
     const uint8_t *p = (const uint8_t *)frame;
-    if (s == NULL || frame == NULL || s->status.phase != WF4_PHASE_RUN ||
-        bytes < 14u || bytes > 1514u ||
-        !wf4_equal(p + 6u, s->mac, 6u) ||
-        wf4_be16(p + 12u) < 1536u ||
-        wf4_be16(p + 12u) == 0x888Eu) {
+    uint32_t ethertype;
+    if (s == NULL || frame == NULL || bytes < 14u || bytes > 1514u ||
+        !wf4_equal(p + 6u, s->mac, 6u)) {
+        return -6;
+    }
+    ethertype = wf4_be16(p + 12u);
+    if (s->join.host_supplicant != 0u) {
+        if (ethertype == 0x888Eu) {
+            int protect;
+            if (s->status.phase < WF4_PHASE_AUTH ||
+                s->status.phase >= WF4_PHASE_FAILED) {
+                return -6;
+            }
+            protect = (s->status.phase == WF4_PHASE_RUN &&
+                       s->keys_installed != 0u && s->port_open != 0u) ? 1 : 0;
+            return wf4_transmit(s, frame, bytes, 0, protect, 0);
+        }
+        if (s->status.phase != WF4_PHASE_RUN || ethertype < 1536u ||
+            !s->keys_installed || !s->port_open) {
+            return -6;
+        }
+        return wf4_transmit(s, frame, bytes, 0, 1, 0);
+    }
+    if (s->status.phase != WF4_PHASE_RUN || ethertype < 1536u ||
+        ethertype == 0x888Eu) {
         return -6;
     }
     return wf4_transmit(s, frame, bytes, 0,
                         s->join.auth_upper != 0u, 0);
+}
+
+int wf4_station_host_set_pairwise(WF4_STATION *s, const uint8_t key[16])
+{
+    if (s == NULL || key == NULL || s->join.host_supplicant == 0u ||
+        s->status.phase < WF4_PHASE_KEYS ||
+        s->status.phase > WF4_PHASE_RUN) {
+        return -1;
+    }
+    wf4_memcpy(s->ptk + 32u, key, 16u);
+    s->host_pair_key = 1u;
+    return 0;
+}
+
+int wf4_station_host_set_group(WF4_STATION *s, const uint8_t key[16],
+                               uint32_t key_index, const uint8_t rsc[8])
+{
+    if (s == NULL || key == NULL || s->join.host_supplicant == 0u ||
+        s->status.phase < WF4_PHASE_KEYS ||
+        s->status.phase > WF4_PHASE_RUN) {
+        return -1;
+    }
+    wf4_memcpy(s->gtk, key, 16u);
+    s->gtk_index = key_index & 3u;
+    if (rsc != NULL) {
+        wf4_memcpy(s->rsc, rsc, 8u);
+    } else {
+        wf4_bzero(s->rsc, sizeof(s->rsc));
+    }
+    s->host_group_key = 1u;
+    return 0;
+}
+
+int wf4_station_host_commit_keys(WF4_STATION *s)
+{
+    if (s == NULL || s->join.host_supplicant == 0u) return -1;
+    if (s->status.phase == WF4_PHASE_RUN) return 0;
+    if (s->status.phase != WF4_PHASE_KEYS) return -1;
+    if (s->host_pair_key == 0u || s->host_group_key == 0u) return 0;
+    if (s->host_keys_committed != 0u) return 0;
+    s->host_keys_committed = 1u;
+    s->handshake = 3u;
+    s->status.phase = WF4_PHASE_INSTALL;
+    s->deadline = s->now + 10000000u;
+    wf4_notify(s);
+    return wf4_command(s, WF4_CMD_PAIRWISE_KEY);
 }
 
 int wf4_station_control_sent(WF4_STATION *s, uint32_t cmd)

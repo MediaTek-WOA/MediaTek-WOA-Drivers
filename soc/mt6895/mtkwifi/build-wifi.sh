@@ -4,7 +4,7 @@
 #
 # mtkwifi.sys contains:
 #   - the freestanding WDM/hardware/W4 station runtime core (win_wdm.h ABI)
-#   - the NDIS WDI miniport (W5B-1) + \\.\MtkWifi0 control device front-end
+#   - the NDIS WDI miniport (W5B-2) + \\.\MtkWifi0 control device front-end
 #     (mtkwifi_wdi.c + mtkwifi_wdi_tlv.cpp, compiled against WDK WDI/NDIS
 #     headers and linked with ndis.lib + TLVGeneratorParser.lib)
 #
