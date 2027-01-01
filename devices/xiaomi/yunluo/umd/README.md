@@ -24,7 +24,8 @@ umd/
 
 - **d3d10umd 前端**：从 Mesa 删除后恢复的 D3D10 DDI 前端，并做了 WDDM/ARM64/MSVC 适配、
   D3D9 兼容路径、共享 BGRA 主表面、Present 拷贝与缩放、`SV_VertexID` 修正、
-  双源混合（DirectWrite 字形）降级与 `SAMPLE`/`SAMPLE_I` 分离采样器输出 swizzle。
+  双源混合（DirectWrite 字形）降级、`SAMPLE`/`SAMPLE_I` 分离采样器输出 swizzle，
+  以及按输入布局 DXGI 格式类别对 VS 整数顶点输入定型（修复 DirectWrite/D2D 文字不渲染）。
 - **Mesa 公共层**：`tgsi_to_nir` 支持 TGSI `SAMPLE`/`SAMPLE_I` 分离采样器视图与资源 swizzle、
   纹理计数与 TTN 跟踪；`renderonly` 辅助接口；`libsync`/`os_mman`/`blake3` 的 Windows 适配。
 - **Panfrost 后端**：WDDM KMT 设备封装、Valhall v9 (Mali-G57) 双核支持、无 VBO 的渲染支撑、
@@ -48,8 +49,6 @@ umd/
 
 ## 已知问题（0.3.0.7）
 
-- DirectWrite / D2D 界面文字不渲染（其余 UI、图片正常）；字形着色器路径使用
-  `ld`（映射到 TGSI `SAMPLE_I`）与双源混合，相关线索见 `TRACE.txt` 与 `ShaderNir.c`；
 - 面板默认按原生竖屏 `1200x2000` 暴露，VidPn 未固定 90° 旋转（`mali/display/src/MtkDispVidPn.c`）；
 - 模糊背景（Mica/Acrylic）外围出现一圈灰边（疑与采样地址模式/采样器翻译有关）；
 - 60/90 Hz 切换仍在排查。

@@ -34,6 +34,7 @@
 #include "Draw.h"
 #include "State.h"
 #include "Shader.h"
+#include "ShaderNir.h"
 
 #include "Debug.h"
 
@@ -98,6 +99,29 @@ static void
 ResolveState(Device *pDevice)
 {
    struct pipe_context *pipe = pDevice->pipe;
+
+   /* Bind a VS variant whose integer vertex inputs match the formats in the
+    * current input layout (VsSetShader binds the base all-float handle). */
+   if (pDevice->bound_vs && pDevice->bound_vs->handle &&
+       pDevice->bound_vs->state.tokens &&
+       !(pDevice->bound_empty_gs && pDevice->bound_vs->state.tokens)) {
+      unsigned char cls[32] = {0};
+      unsigned n = 0;
+      if (pDevice->element_layout) {
+         n = pDevice->element_layout->state.count;
+         if (n > 32)
+            n = 32;
+         memcpy(cls, pDevice->element_layout->input_class, n);
+      }
+      void *want = yunluo_vs_get_variant(pipe, &pDevice->bound_vs->state,
+                                         cls, n, pDevice->bound_vs->handle);
+      if (!pDevice->bound_vs_pipe_valid || pDevice->bound_vs_pipe_handle != want) {
+         pipe->bind_vs_state(pipe, want);
+         pDevice->bound_vs_pipe_handle = want;
+         pDevice->bound_vs_pipe_valid = true;
+      }
+   }
+
    if (pDevice->bound_empty_gs && pDevice->bound_vs &&
        pDevice->bound_vs->state.tokens) {
       Shader *gs = pDevice->bound_empty_gs;

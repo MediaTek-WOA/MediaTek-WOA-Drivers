@@ -405,6 +405,10 @@ CastPipeShader(D3D10DDI_HSHADER hShader)
 struct ElementLayout
 {
    struct cso_velems_state state;
+   /* Per VS input register: 0 = float/unorm/snorm, 1 = SINT, 2 = UINT,
+    * from the original DXGI element format. Used to type the VS input
+    * loads so integer vertex attributes are not converted to float. */
+   unsigned char input_class[32];
 };
 
 

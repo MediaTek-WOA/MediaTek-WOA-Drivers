@@ -9,6 +9,10 @@ extern "C" {
 #endif
 void *yunluo_create_vs_state(struct pipe_context *pipe,
                              const struct pipe_shader_state *state);
+void *yunluo_vs_get_variant(struct pipe_context *pipe,
+                            const struct pipe_shader_state *state,
+                            const unsigned char *classes, unsigned num_classes,
+                            void *base_handle);
 bool yunluo_tgsi_has_color1_output(const struct tgsi_token *tokens);
 void *yunluo_create_fs_state(struct pipe_context *pipe,
                              const struct pipe_shader_state *state,

@@ -322,6 +322,16 @@ CreateElementLayout(
 
       const unsigned slot = pVertexElement->InputSlot;
       const enum pipe_format fmt = FormatTranslate(pVertexElement->Format, false);
+      if (pVertexElement->InputRegister < 32) {
+         unsigned char cls = 0;
+         if (fmt != PIPE_FORMAT_NONE) {
+            if (util_format_is_pure_sint(fmt))
+               cls = 1;
+            else if (util_format_is_pure_uint(fmt))
+               cls = 2;
+         }
+         pElementLayout->input_class[pVertexElement->InputRegister] = cls;
+      }
       const unsigned elem_bytes =
             (fmt != PIPE_FORMAT_NONE) ? util_format_get_blocksize(fmt) : 0;
       unsigned byte_offset = pVertexElement->AlignedByteOffset;
