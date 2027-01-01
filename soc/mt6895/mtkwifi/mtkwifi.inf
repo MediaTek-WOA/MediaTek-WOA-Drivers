@@ -1,11 +1,12 @@
 ;-------------------------------------------------------------------------------
-; mtkwifi.inf - MediaTek MT6637 Connsys WLAN NDIS 6.30 virtual Ethernet miniport
+; mtkwifi.inf - MediaTek MT6637 Connsys WLAN NDIS WDI miniport (W5B-1)
 ;
-; Root-enumerated NDIS 6.30 virtual Ethernet adapter backed by the persistent
-; MT6895/MT6637 W4 WPA2 station runtime.  The control device \\.\MtkWifi0 is
-; exposed by the same driver; firmware/NVRAM are read at runtime from
-; %SystemRoot%\System32\drivers\mtkwifi\ and are not part of this package.
-; mtkwifi.cat is generated and signed with the test signing certificate.
+; Root-enumerated native Wi-Fi (WDI + WlanSvc) adapter backed by the persistent
+; MT6895/MT6637 W1-W3 runtime.  The adapter exposes the native Wi-Fi icon and
+; dual-band scan list; the control device \\.\MtkWifi0 remains available.
+; Firmware/NVRAM are read at runtime from %SystemRoot%\System32\drivers\mtkwifi\
+; and are not part of this package.  mtkwifi.cat is generated and signed with
+; the test signing certificate.
 ;-------------------------------------------------------------------------------
 
 [Version]
@@ -13,7 +14,7 @@ Signature   = "$Windows NT$"
 Class       = Net
 ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 01/01/2027,1.0.1.0
+DriverVer   = 01/01/2027,1.0.2.2
 CatalogFile = mtkwifi.cat
 PnpLockDown = 1
 
@@ -27,24 +28,37 @@ ExcludeFromSelect = *
 %DeviceDesc% = MtkWifi.ndi, root\MTK6637_WLAN
 
 [MtkWifi.ndi]
-Characteristics    = 0x1 ; NCF_VIRTUAL
-*IfType            = 0x6 ; IF_TYPE_ETHERNET_CSMACD
-*MediaType         = 0x0 ; NdisMedium802_3
-*PhysicalMediaType = 14  ; NdisPhysicalMedium802_3
-AddReg             = MtkWifi.Reg
-CopyFiles          = MtkWifi.CopyFiles
+Characteristics     = 0x21 ; NCF_VIRTUAL | NCF_HAS_UI
+*IfType             = 71   ; IF_TYPE_IEEE80211
+*MediaType          = 16   ; NdisMediumNative802_11
+*PhysicalMediaType  = 9    ; NdisPhysicalMediumNative802_11
+*IfConnectorPresent = 1
+*ConnectionType     = 1    ; NET_IF_CONNECTION_DEDICATED
+*DirectionType      = 0    ; NET_IF_DIRECTION_SENDRECEIVE
+*AccessType         = 2    ; NET_IF_ACCESS_BROADCAST
+*HardwareLoopback   = 0
+AddReg              = MtkWifi.Reg
+CopyFiles           = MtkWifi.CopyFiles
+Include             = netvwifibus.inf
+Needs               = VWiFiBus.CopyFiles
+
+[MtkWifi.ndi.HW]
+Include = netvwifibus.inf
+Needs   = VWiFiBus.PnPFilterRegistration.HW
 
 [MtkWifi.ndi.Services]
-AddService         = mtkwifi, 0x00000002, MtkWifi.Service
+Include = netvwifibus.inf
+Needs   = VWiFiBus.Services
+AddService = mtkwifi, 0x00000002, MtkWifi.Service
+
+[MtkWifi.ndi.Interfaces]
+Include = netvwifibus.inf
+Needs   = VWiFiBus.Interfaces
 
 [MtkWifi.Reg]
 HKR, Ndi,                 Service,              0, "mtkwifi"
 HKR, Ndi\Interfaces,      UpperRange,           0, "ndis5"
-HKR, Ndi\Interfaces,      LowerRange,           0, "ethernet"
-HKR, Ndi\Params\*IfType,  ParamDesc,            0, %IfTypeDesc%
-HKR, Ndi\Params\*IfType,  default,              0, "6"
-HKR, Ndi\Params\*IfType,  type,                 0, "enum"
-HKR, Ndi\Params\*IfType\Enum, "6",              0, %EthernetDesc%
+HKR, Ndi\Interfaces,      LowerRange,           0, "wlan,ethernet,vwifi"
 
 [MtkWifi.CopyFiles]
 mtkwifi.sys,,,2
@@ -55,6 +69,7 @@ ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
 StartType      = 3 ; SERVICE_DEMAND_START
 ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %12%\mtkwifi.sys
+LoadOrderGroup = NDIS
 
 [SourceDisksNames]
 1 = %DiskId1%,,,""
@@ -69,7 +84,5 @@ MtkWifi.CopyFiles = 12
 ProviderString = "MediaTek"
 ManufacturerName = "MediaTek"
 DeviceDesc = "MediaTek MT6637 Connsys Wireless LAN Adapter"
-ServiceDesc = "MediaTek MT6637 Wi-Fi Station Miniport"
+ServiceDesc = "MediaTek MT6637 Wi-Fi WDI Station Miniport"
 DiskId1 = "MediaTek MT6637 Wi-Fi Driver Install Disk"
-IfTypeDesc = "Interface Type"
-EthernetDesc = "Ethernet"

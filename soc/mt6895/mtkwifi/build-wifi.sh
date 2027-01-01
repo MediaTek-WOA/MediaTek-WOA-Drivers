@@ -4,8 +4,9 @@
 #
 # mtkwifi.sys contains:
 #   - the freestanding WDM/hardware/W4 station runtime core (win_wdm.h ABI)
-#   - the NDIS 6.30 Ethernet miniport + \\.\MtkWifi0 control device front-end
-#     (mtkwifi_ndis.c, compiled against WDK ndis.h and linked with ndis.lib)
+#   - the NDIS WDI miniport (W5B-1) + \\.\MtkWifi0 control device front-end
+#     (mtkwifi_wdi.c + mtkwifi_wdi_tlv.cpp, compiled against WDK WDI/NDIS
+#     headers and linked with ndis.lib + TLVGeneratorParser.lib)
 #
 # Usage: build-wifi.sh [output.sys] [output.exe]
 # Env:   LIBDIR, BUILD_TMP_DIR, WDK_KITS_DIR, NDIS_INC_TREE
@@ -26,7 +27,13 @@ OBJ_DIR="${BUILD_TMP_DIR:-$ROOT/build/wifi/obj}"
 
 for p in "$LIBDIR/ntoskrnl.lib" "$ROOT/common/include/win_wdm.h" \
          "$WDK_ROOT/Include/$WDK_VER/km/ndis.h" \
-         "$WDK_LIB/ndis.lib"; do
+         "$WDK_ROOT/Include/$WDK_VER/km/dot11wdi.h" \
+         "$WDK_ROOT/Include/$WDK_VER/km/wditypes.hpp" \
+         "$WDK_ROOT/Include/$WDK_VER/km/wlan/1.0/TlvGeneratorParser.hpp" \
+         "$WDK_LIB/ndis.lib" \
+         "$WDK_LIB/wlan/1.0/TLVGeneratorParser.lib" \
+         "$WDK_LIB/libcntpr.lib" \
+         "$WDK_LIB/bufferoverflowfastfailk.lib"; do
     if [ ! -e "$p" ]; then
         echo "error: missing build dependency: $p" >&2
         exit 1
@@ -37,7 +44,9 @@ mkdir -p "$(dirname "$OUT")" "$(dirname "$OUT_CLI")" "$OBJ_DIR"
 
 # Generate a case-sensitive-filesystem friendly include closure for ndis.h
 # (same approach as mtkmali/wddm/build-wddm.sh).
-if [ ! -e "$INC_TREE/ndis.h" ]; then
+if [ ! -e "$INC_TREE/ndis.h" ] || [ ! -e "$INC_TREE/dot11wdi.h" ] || \
+   [ ! -e "$INC_TREE/wditypes.hpp" ] || [ ! -e "$INC_TREE/pshpack8.h" ] || \
+   [ ! -e "$INC_TREE/poppack.h" ]; then
     rm -rf "$INC_TREE"
     mkdir -p "$INC_TREE"
     python3 - "$INC_TREE" "$WDK_ROOT/Include/$WDK_VER" "$SDK_ROOT/Include/$WDK_VER" <<'PY'
@@ -63,7 +72,8 @@ for root in roots:
                 index[bkey] = full
 inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)[">]', re.M)
 seeds = ['ntddk.h', 'ndis.h', 'ntstatus.h', 'netevent.h', 'netpnp.h',
-         'ndis/oidrequest.h', 'ndis/nblapi.h', 'ndis/mdlapi.h']
+         'ndis/oidrequest.h', 'ndis/nblapi.h', 'ndis/mdlapi.h',
+         'dot11wdi.h', 'wditypes.hpp', 'pshpack8.h', 'poppack.h']
 queue = deque((s.lower(), s) for s in seeds)
 parsed = set()
 while queue:
@@ -120,8 +130,19 @@ clang "${COMMON_FLAGS[@]}" \
     -D_ARM64_ -D_KERNEL_MODE \
     -DNTDDI_VERSION=0x0A000008 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
     -isystem "$INC_TREE" -I"$SCRIPT_DIR" \
-    -c "$SCRIPT_DIR/mtkwifi_ndis.c" \
-    -o "$OBJ_DIR/mtkwifi_ndis.obj"
+    -I"$WDK_ROOT/Include/$WDK_VER/km/wlan/1.0" \
+    -c "$SCRIPT_DIR/mtkwifi_wdi.c" \
+    -o "$OBJ_DIR/mtkwifi_wdi.obj"
+
+clang++ --target=aarch64-pc-windows-msvc -std=c++17 -O2 -Wall -Wextra \
+    -Wno-unused-parameter -fno-exceptions -fno-rtti \
+    -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone \
+    -fms-extensions -fms-compatibility \
+    -D_ARM64_ -D_KERNEL_MODE \
+    -DNTDDI_VERSION=0x0A000008 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
+    -isystem "$INC_TREE" -I"$SCRIPT_DIR" \
+    -c "$SCRIPT_DIR/mtkwifi_wdi_tlv.cpp" \
+    -o "$OBJ_DIR/mtkwifi_wdi_tlv.obj"
 
 clang "${COMMON_FLAGS[@]}" \
     -I"$SCRIPT_DIR" \
@@ -136,8 +157,10 @@ lld-link /machine:arm64 /subsystem:native,10.00 /osversion:10.00 /driver:wdm \
     /base:0x140000000 /opt:ref /opt:icf /incremental:no /integritycheck:no \
     /out:"$OUT" \
     "$OBJ_DIR/mtkwifi.obj" "$OBJ_DIR/mtkwifi_w4.obj" \
-    "$OBJ_DIR/mtkwifi_ndis.obj" \
-    "$LIBDIR/ntoskrnl.lib" "$WDK_LIB/ndis.lib"
+    "$OBJ_DIR/mtkwifi_wdi.obj" "$OBJ_DIR/mtkwifi_wdi_tlv.obj" \
+    "$WDK_LIB/wlan/1.0/TLVGeneratorParser.lib" \
+    "$WDK_LIB/ndis.lib" "$WDK_LIB/libcntpr.lib" \
+    "$WDK_LIB/bufferoverflowfastfailk.lib" "$LIBDIR/ntoskrnl.lib"
 
 lld-link /machine:arm64 /subsystem:console /entry:mainCRTStartup /nodefaultlib \
     /out:"$OUT_CLI" \

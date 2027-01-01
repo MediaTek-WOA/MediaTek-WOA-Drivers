@@ -840,6 +840,35 @@ typedef struct _WIFI_W5_STATE {
     uint32_t Tx0FaultLogged;
 } WIFI_W5_STATE;
 
+/* W5B WDI persistent station runtime / native scan cache. */
+typedef struct _WF_W5B_BSS {
+    uint8_t  valid;
+    uint8_t  is_probe;
+    uint8_t  bssid[6];
+    uint8_t  pad[2];
+    uint32_t channel;
+    uint32_t band;
+    int32_t  rssi;
+    uint32_t ssid_len;
+    uint8_t  ssid[32];
+    uint32_t body_len;
+    uint8_t  body[MTK_WIFI_W5B_BODY_MAX];
+} WF_W5B_BSS;
+
+typedef struct _WIFI_W5B_STATE {
+    volatile LONG Active;
+    volatile LONG ScanAbort;
+    uint32_t BootOk;
+    uint32_t LastScanAborted;
+    uint32_t ScanCount;
+    uint32_t LastScanOk;
+    uint32_t LastScanStage;
+    uint32_t LastScanDetail;
+    uint32_t NextScanSeq;
+    uint32_t BssCount;
+    WF_W5B_BSS Bss[MTK_WIFI_W5B_MAX_BSS];
+} WIFI_W5B_STATE;
+
 /* NDIS bridge hooks (registered by mtkwifi_ndis.c MiniportInitializeEx). */
 static void *g_NdisHookCtx;
 static MTK_WIFI_NDIS_RX_CB g_NdisRxCb;
@@ -864,6 +893,7 @@ typedef struct _MTK_WIFI_DEVICE {
     ULONG         NvBlobSize;
     UCHAR         NvBlob[MTK_WIFI_NVRAM_MAX];
     WIFI_W5_STATE W5;
+    WIFI_W5B_STATE W5B;
     WIFI_RUN_CTX  Run;
 } MTK_WIFI_DEVICE, *PMTK_WIFI_DEVICE;
 
@@ -6092,6 +6122,53 @@ static int wf_w3_parse_frame(WIFI_RUN_CTX *c, const uint8_t *buf,
             c->w3.logged_aps++;
         }
     }
+    if (c->dev != NULL && c->dev->W5B.Active != 0) {
+        uint32_t blen = (n >= 24u) ? (n - 24u) : 0u;
+        if (blen >= 12u && blen <= MTK_WIFI_W5B_BODY_MAX) {
+            WF_W5B_BSS *e = NULL;
+            uint32_t bi;
+            uint8_t is_probe = ((fc & 0x00FCu) == 0x0050u) ? 1u : 0u;
+            for (bi = 0u; bi < c->dev->W5B.BssCount; ++bi) {
+                WF_W5B_BSS *cand = &c->dev->W5B.Bss[bi];
+                if (cand->valid != 0u &&
+                    wf_w2_memcmp(cand->bssid, f + 16u, 6u) == 0) {
+                    e = cand;
+                    break;
+                }
+            }
+            if (e == NULL && c->dev->W5B.BssCount < MTK_WIFI_W5B_MAX_BSS) {
+                e = &c->dev->W5B.Bss[c->dev->W5B.BssCount++];
+                wf_zero(e, sizeof(*e));
+            }
+            if (e != NULL) {
+                uint32_t was_valid = e->valid;
+                uint32_t was_probe = e->is_probe;
+                uint32_t replace_body = 0u;
+                if (was_valid == 0u) {
+                    replace_body = 1u;
+                } else if (is_probe != 0u && was_probe == 0u) {
+                    replace_body = 1u;
+                } else if (is_probe == was_probe && blen > e->body_len) {
+                    replace_body = 1u;
+                }
+                e->valid = 1u;
+                wf_copy(e->bssid, f + 16u, 6u);
+                e->channel = channel;
+                e->band = band;
+                e->rssi = rssi;
+                if (ssid_len != 0u || was_valid == 0u) {
+                    e->ssid_len = ssid_len;
+                    wf_zero(e->ssid, sizeof(e->ssid));
+                    if (ssid_len != 0u) wf_copy(e->ssid, ssid, ssid_len);
+                }
+                if (replace_body != 0u) {
+                    e->is_probe = is_probe;
+                    e->body_len = blen;
+                    wf_copy(e->body, f + 24u, blen);
+                }
+            }
+        }
+    }
     if (c->w4.capture_enabled != 0u) {
         wf_w4_consider_ap(c, f, n, rssi, channel, ssid, ssid_len);
     }
@@ -6377,14 +6454,15 @@ static uint32_t wf_w3_build_scan_packet(WIFI_RUN_CTX *c, uint32_t cmd_seq,
     return total;
 }
 
-static int wf_w3_scan_round(WIFI_RUN_CTX *c, uint32_t round)
+static int wf_w3_scan_round_seq(WIFI_RUN_CTX *c, uint32_t round,
+                                uint32_t scan_seq)
 {
     MTK_WIFI_W3_RESULT *w3 = c->w3res;
     uint32_t cmd_seq = c->w3.seq++;
-    uint32_t scan_seq = 0x70u + round;
     uint32_t total;
     uint32_t polls;
     int done = 0;
+    int aborted = 0;
 
     total = wf_w3_build_scan_packet(c, cmd_seq, scan_seq);
     if (total == 0u) {
@@ -6406,6 +6484,11 @@ static int wf_w3_scan_round(WIFI_RUN_CTX *c, uint32_t round)
     c->w3.scan_collecting = 1u;
     for (polls = 0; polls < WF_W3_SCAN_POLL_MAX; ++polls) {
         int activity = 0;
+        if (c->dev != NULL && c->dev->W5B.Active != 0 &&
+            c->dev->W5B.ScanAbort != 0) {
+            aborted = 1;
+            break;
+        }
         if (wf_w3_drain_rx(c, 32u, &activity) < 0) {
             wf_w3_snapshot_rx(c, round);
             c->w3.scan_collecting = 0u;
@@ -6434,14 +6517,15 @@ static int wf_w3_scan_round(WIFI_RUN_CTX *c, uint32_t round)
         uint32_t cancel_total;
         wf_w3_snapshot_rx(c, round);
         c->w3.scan_collecting = 0u;
-        wf_logf("mtkwifi: W3 scan timeout round=%u seq=%u polls=%u frames=%u",
-                round + 1u, scan_seq, polls, w3->frames_seen);
+        wf_logf("mtkwifi: W3 scan %s round=%u seq=%u polls=%u frames=%u",
+                aborted ? "aborted" : "timeout", round + 1u, scan_seq,
+                polls, w3->frames_seen);
         if (wf_w3_tx_cmd(c, 0x1Bu, c->w3.seq++, 4u, 0x8000u, &cancel_total)) {
             pkt[64] = (uint8_t)scan_seq;
             (void)wf_w3_send_pkt(c, cancel_total);
         }
         return wf_w3_fail(c, MTK_WIFI_W3_STAGE_SCAN_WAIT,
-                          0x2000u + polls);
+                          (aborted ? 0x4000u : 0x2000u) + polls);
     }
     wf_w3_snapshot_rx(c, round);
     c->w3.scan_collecting = 0u;
@@ -6450,6 +6534,11 @@ static int wf_w3_scan_round(WIFI_RUN_CTX *c, uint32_t round)
             round + 1u, polls, w3->scan_channels_last,
             w3->frames_seen, w3->ap_count);
     return 1;
+}
+
+static int wf_w3_scan_round(WIFI_RUN_CTX *c, uint32_t round)
+{
+    return wf_w3_scan_round_seq(c, round, 0x70u + round);
 }
 
 static int wf_w3_scan(WIFI_RUN_CTX *c)
@@ -8735,6 +8824,509 @@ static void wf_w5_snapshot(PMTK_WIFI_DEVICE dev, MTK_WIFI_W5_RESULT *out)
     wf_w5_update_result(dev, out, dev->W5.Active != 0);
 }
 
+static int wf_wait_busy_idle(PMTK_WIFI_DEVICE dev);
+
+static int wf_w5b_boot_core(PMTK_WIFI_DEVICE dev)
+{
+    WIFI_RUN_CTX *c = &dev->Run;
+    MTK_WIFI_W3_RESULT *w3 = &dev->LastResultW3;
+    MTK_WIFI_W2_RESULT *w2 = &w3->w2;
+    MTK_WIFI_W1_RESULT *r = &w2->w1;
+    int boot_ok = 0;
+    int common_touched = 0;
+    uint32_t i;
+    uint32_t ready_val = 0;
+    uint32_t polls = 0;
+    uint32_t pkt_total = 0;
+    uint32_t boot_fail_stage = 0;
+    uint32_t boot_fail_detail = 0;
+
+    if (dev == NULL) return 0;
+    if (dev->W5B.Active != 0 && dev->W5B.BootOk != 0) return 1;
+    if (dev->W5.Active != 0 || dev->W5.WorkerCreated != 0u) {
+        wf_logf("mtkwifi: W5B boot refused: W5A runtime active");
+        return 0;
+    }
+    wf_zero(w3, sizeof(*w3));
+    w3->version = MTK_WIFI_W3_UAPI_VERSION;
+    w3->size = (uint32_t)sizeof(*w3);
+    wf_zero(w2, sizeof(*w2));
+    w2->version = MTK_WIFI_W2_UAPI_VERSION;
+    w2->size = (uint32_t)sizeof(*w2);
+    wf_zero(r, sizeof(*r));
+    r->version = MTK_WIFI_UAPI_VERSION;
+    r->size = (uint32_t)sizeof(*r);
+    for (i = 0; i < MTK_WIFI_LDO_FIELD_COUNT; ++i) {
+        r->ldo_final[i] = 0xFFFFFFFFU;
+    }
+
+    wf_zero(c, sizeof(*c));
+    c->dev = dev;
+    c->res = r;
+    c->w2res = w2;
+    c->w3res = w3;
+    c->w3.fem_profile = dev->W3FemProfile;
+    if (c->w3.fem_profile > MTK_WIFI_W3_FEM_MAX_PROFILE) {
+        c->w3.fem_profile = MTK_WIFI_W3_FEM_DEFAULT;
+    }
+    for (i = 0; i < MTK_WIFI_LDO_FIELD_COUNT; ++i) {
+        c->supplies[i] = g_supply_template[i];
+    }
+    dev->W5B.BootOk = 0;
+    dev->W5B.ScanAbort = 0;
+    dev->W5B.LastScanAborted = 0;
+    dev->W5B.LastScanOk = 0;
+    dev->W5B.LastScanStage = 0;
+    dev->W5B.LastScanDetail = 0;
+    dev->W5B.NextScanSeq = 0x70u;
+    dev->W5B.BssCount = 0;
+
+    wf_logf("mtkwifi: W5B boot start firmware_dir=C:\\Windows\\System32\\drivers\\mtkwifi fem_profile=%u",
+            c->w3.fem_profile);
+
+    if (!wf_w2_preload(c, dev)) {
+        boot_fail_stage = MTK_WIFI_W2_STAGE_PRELOAD;
+        boot_fail_detail = c->w2.fail_detail;
+        goto fail;
+    }
+    if (!wf_map_all(c)) {
+        boot_fail_stage = MTK_WIFI_W2_STAGE_MMAP;
+        boot_fail_detail = 1;
+        goto fail;
+    }
+    if (!wf_pmif_probe(c)) {
+        boot_fail_stage = MTK_WIFI_W2_STAGE_W1_BRINGUP;
+        boot_fail_detail = 0x100;
+        goto fail;
+    }
+    if (!wf_power_on(c)) {
+        common_touched = 1;
+        boot_fail_stage = MTK_WIFI_W2_STAGE_W1_BRINGUP;
+        boot_fail_detail = 0x200;
+        goto fail;
+    }
+    common_touched = 1;
+    if (!wf_identify(c)) {
+        boot_fail_stage = MTK_WIFI_W2_STAGE_W1_BRINGUP;
+        boot_fail_detail = 0x300;
+        goto fail;
+    }
+    if (!wf_d_die_cfg(c)) {
+        boot_fail_stage = MTK_WIFI_W2_STAGE_W1_BRINGUP;
+        boot_fail_detail = 0x400;
+        goto fail;
+    }
+    if (!wf_conn_pos3(c)) {
+        boot_fail_stage = MTK_WIFI_W2_STAGE_W1_BRINGUP;
+        boot_fail_detail = 0x500;
+        goto fail;
+    }
+    if (!wf_wt_slp_adie_cfg(c)) {
+        boot_fail_stage = MTK_WIFI_W2_STAGE_W1_BRINGUP;
+        boot_fail_detail = 0x600;
+        goto fail;
+    }
+    if (!wf_adie_prep(c)) {
+        boot_fail_stage = MTK_WIFI_W2_STAGE_W1_BRINGUP;
+        boot_fail_detail = 0x700;
+        goto fail;
+    }
+
+    if (!wf_w2_map(c)) goto boot_fail;
+    if (!wf_w2_wfsys_power_on(c)) goto boot_fail;
+    if (!wf_w2_emi_stage(c)) goto boot_fail;
+    if (!wf_w2_rom_release(c)) goto boot_fail;
+    if (!wf_w2_acquire_owner(c)) goto boot_fail;
+    if (!wf_w2_wfdma_init(c)) goto boot_fail;
+    if (!wf_w3_pinmux_apply(c)) goto boot_fail;
+    wf_w3_log_hw_state(c, "w5b_pre_phy");
+    if (!wf_w3_phy_prepare(c)) goto boot_fail;
+    wf_w3_log_hw_state(c, "w5b_post_phy");
+    if (!wf_w2_dyn_copy(c)) goto boot_fail;
+
+    pkt_total = wf_w2_build_cmd(c->w2.scratch, 8u, 0x41u, 3u, 0u, 0x8000u);
+    if (pkt_total == 0u ||
+        !wf_w2_tx15_send(c, c->w2.scratch, pkt_total, NULL)) {
+        boot_fail_stage = MTK_WIFI_W2_STAGE_FW_START;
+        boot_fail_detail = 1;
+        goto boot_fail;
+    }
+    w2->fw_start_tx_ok = 1;
+    wf_logf("mtkwifi: W5B FW_START sent cid=41 seq=3");
+
+    for (polls = 0; polls < 3000u; ++polls) {
+        if (!wf_w2_rd(c, 0x180600F0U, &ready_val)) {
+            boot_fail_stage = MTK_WIFI_W2_STAGE_N9_READY;
+            boot_fail_detail = 1;
+            goto boot_fail;
+        }
+        if ((ready_val & WF_W2_READY_BITS) == WF_W2_READY_BITS) {
+            w2->n9_ready = 1;
+            w2->n9_ready_value = ready_val;
+            w2->n9_polls = polls;
+            break;
+        }
+        wf_delay_us(1000u);
+    }
+    if (!w2->n9_ready) {
+        w2->n9_ready_value = ready_val;
+        w2->n9_polls = polls;
+        boot_fail_stage = MTK_WIFI_W2_STAGE_N9_READY;
+        boot_fail_detail = ready_val;
+        goto boot_fail;
+    }
+    w2->ready_reg = ready_val;
+    wf_logf("mtkwifi: W5B N9 ready value=%08x polls=%u",
+            ready_val, polls);
+
+    for (i = 0; i < 200u; ++i) {
+        uint32_t len = 0;
+        uint8_t *frame = c->w2.scratch + 4096u;
+        int rr = wf_w2_rx_poll(c, 2u, frame, 4096u, &len);
+        if (rr < 0) {
+            boot_fail_stage = MTK_WIFI_W2_STAGE_N9_READY;
+            boot_fail_detail = 2;
+            goto boot_fail;
+        }
+        if (rr > 0) {
+            wf_w2_record_event(c, frame, len);
+            if (len >= 24u + 12u && frame[28] == 1u && frame[29] == 3u) {
+                w2->fw_start_result_seen = 1;
+                w2->fw_start_status = frame[32];
+                w2->fw_start_cid = frame[33];
+                w2->fw_start_seq = frame[29];
+                break;
+            }
+            continue;
+        }
+        wf_delay_us(1000u);
+    }
+
+    if (!wf_w2_get_capability(c)) goto boot_fail;
+    boot_ok = 1;
+    w2->success = 1;
+    if (!wf_w3_control_init(c)) {
+        boot_fail_stage = MTK_WIFI_W3_STAGE_CTRL_INIT;
+        boot_fail_detail = c->w3.fail_detail;
+        goto boot_fail;
+    }
+    wf_w3_log_hw_state(c, "w5b_post_ctrl");
+    dev->W5B.BootOk = 1;
+    dev->W5B.Active = 1;
+    dev->HasResultW3 = 1;
+    w3->success = 1;
+    w3->error_stage = 0;
+    w3->error_detail = 0;
+    wf_logf("mtkwifi: W5B boot ready boot=%u hw_kept=1 w3_ctrl=%u clk_52m=%u",
+            boot_ok, w3->control_ok, c->is_52m);
+    return 1;
+
+boot_fail:
+    boot_fail_stage = c->w2.fail_stage ? c->w2.fail_stage :
+                      (c->fail_stage ? c->fail_stage :
+                       (boot_fail_stage ? boot_fail_stage : 1u));
+    boot_fail_detail = c->w2.fail_stage ? c->w2.fail_detail :
+                       (c->fail_detail ? c->fail_detail : boot_fail_detail);
+    wf_logf("mtkwifi: W5B boot failed stage=%u detail=%08x",
+            boot_fail_stage, boot_fail_detail);
+    if (c->w2.fail_stage == 0u) {
+        (void)wf_w2_fail(c, boot_fail_stage, boot_fail_detail);
+    }
+
+fail:
+    if (c->w2res != NULL) {
+        if (c->w2.fail_stage == 0u && boot_fail_stage != 0u) {
+            (void)wf_w2_fail(c, boot_fail_stage, boot_fail_detail);
+        }
+        w2->error_stage = c->w2.fail_stage;
+        w2->error_detail = c->w2.fail_detail;
+        w2->failed_register = c->w2.failed_register;
+    }
+    if (common_touched) {
+        (void)wf_w2_cleanup(c);
+    }
+    if (c->res != NULL) {
+        wf_pmif_sync(c);
+        r->error_stage = c->fail_stage;
+        r->error_detail = c->fail_detail;
+        r->success = 0;
+        if (c->w3res != NULL) {
+            c->w3res->success = 0;
+            c->w3res->error_stage = boot_fail_stage;
+            c->w3res->error_detail = boot_fail_detail;
+            c->w3res->cleanup_ok = w2->cleanup_ok;
+        }
+    }
+    (void)wf_w3_pinmux_restore(c);
+    wf_w2_free_buffers(c);
+    wf_unmap_all(c);
+    wf_zero(c, sizeof(*c));
+    dev->W5B.BootOk = 0;
+    dev->W5B.Active = 0;
+    return 0;
+}
+
+static int wf_w5b_scan_core(PMTK_WIFI_DEVICE dev)
+{
+    WIFI_RUN_CTX *c;
+    MTK_WIFI_W3_RESULT *w3;
+    uint32_t round;
+    uint32_t i;
+
+    if (dev == NULL || dev->W5B.Active == 0 || dev->W5B.BootOk == 0) {
+        if (dev != NULL) {
+            dev->W5B.LastScanOk = 0;
+            dev->W5B.LastScanStage = MTK_WIFI_W3_STAGE_W2_BOOT;
+            dev->W5B.LastScanDetail = 0;
+        }
+        return 0;
+    }
+    c = &dev->Run;
+    w3 = &dev->LastResultW3;
+    if (c->w3res == NULL || c->w2res == NULL || c->res == NULL ||
+        c->w2.scratch == NULL) {
+        dev->W5B.LastScanOk = 0;
+        dev->W5B.LastScanStage = MTK_WIFI_W3_STAGE_SCAN_WAIT;
+        dev->W5B.LastScanDetail = 0xE001u;
+        return 0;
+    }
+    dev->W5B.LastScanAborted = 0;
+    dev->W5B.LastScanOk = 0;
+    dev->W5B.LastScanStage = 0;
+    dev->W5B.LastScanDetail = 0;
+    dev->W5B.BssCount = 0;
+    dev->W5B.NextScanSeq = (dev->W5B.NextScanSeq == 0u) ? 0x70u :
+                           dev->W5B.NextScanSeq;
+
+    w3->scan_rounds_requested = WF_W3_SCAN_ROUNDS;
+    w3->scan_rounds_done = 0;
+    w3->scan_done_events = 0;
+    w3->frames_seen = 0;
+    w3->frames_rejected = 0;
+    w3->raw_rx = 0;
+    w3->rx2_data = 0;
+    w3->rx2_sw = 0;
+    w3->band_frames_2g = 0;
+    w3->band_frames_5g = 0;
+    w3->band_unique_2g = 0;
+    w3->band_unique_5g = 0;
+    w3->ap_count = 0;
+    wf_zero(w3->aps, sizeof(w3->aps));
+    w3->success = 0;
+    w3->error_stage = 0;
+    w3->error_detail = 0;
+    w3->cleanup_ok = 0;
+    c->w3.fail_stage = 0;
+    c->w3.fail_detail = 0;
+    c->w3.scan_active_seq = 0;
+    c->w3.scan_cmd_seq = 0;
+    c->w3.scan_done_flag = 0;
+    c->w3.scan_collecting = 0;
+    c->w3.scan_round = 0;
+
+    if (dev->W5B.ScanAbort != 0) {
+        dev->W5B.LastScanAborted = 1;
+        dev->W5B.LastScanStage = MTK_WIFI_W3_STAGE_SCAN_WAIT;
+        dev->W5B.LastScanDetail = 0x4000u;
+        wf_logf("mtkwifi: W5B scan aborted before start");
+        return 0;
+    }
+    wf_logf("mtkwifi: W5B scan start rounds=%u bss_cache=%u",
+            WF_W3_SCAN_ROUNDS, dev->W5B.BssCount);
+    for (round = 0; round < WF_W3_SCAN_ROUNDS; ++round) {
+        uint32_t seq = dev->W5B.NextScanSeq & 0xFFu;
+        dev->W5B.NextScanSeq = (seq + 1u) & 0xFFu;
+        if (dev->W5B.NextScanSeq == 0u) dev->W5B.NextScanSeq = 1u;
+        if (!wf_w3_scan_round_seq(c, round, seq)) {
+            dev->W5B.LastScanOk = 0;
+            dev->W5B.LastScanStage = c->w3.fail_stage;
+            dev->W5B.LastScanDetail = c->w3.fail_detail;
+            dev->W5B.LastScanAborted = (dev->W5B.ScanAbort != 0) ? 1u : 0u;
+            wf_logf("mtkwifi: W5B scan FAIL round=%u stage=%u detail=%08x aborted=%u bss=%u",
+                    round + 1u, dev->W5B.LastScanStage,
+                    dev->W5B.LastScanDetail, dev->W5B.LastScanAborted,
+                    dev->W5B.BssCount);
+            return 0;
+        }
+        if (round + 1u < WF_W3_SCAN_ROUNDS) {
+            if (dev->W5B.ScanAbort != 0) {
+                dev->W5B.LastScanAborted = 1;
+                dev->W5B.LastScanStage = MTK_WIFI_W3_STAGE_SCAN_WAIT;
+                dev->W5B.LastScanDetail = 0x4000u;
+                wf_logf("mtkwifi: W5B scan aborted between rounds bss=%u",
+                        dev->W5B.BssCount);
+                return 0;
+            }
+            wf_delay_us(20000u);
+        }
+    }
+    dev->W5B.ScanCount++;
+    dev->W5B.LastScanOk = 1;
+    dev->W5B.LastScanAborted = 0;
+    dev->W5B.LastScanStage = 0;
+    dev->W5B.LastScanDetail = 0;
+    w3->success = 1;
+    w3->error_stage = 0;
+    w3->error_detail = 0;
+    for (i = 0u; i < dev->W5B.BssCount; ++i) {
+        if (dev->W5B.Bss[i].valid != 0u && i < 8u) {
+            char text[33];
+            uint32_t k;
+            for (k = 0u; k < dev->W5B.Bss[i].ssid_len && k < 32u; ++k) {
+                uint8_t ch = dev->W5B.Bss[i].ssid[k];
+                text[k] = (ch >= 32u && ch < 127u) ? (char)ch : '?';
+            }
+            text[k] = 0;
+            wf_logf("mtkwifi: W5B BSS #%u bssid=%02x:%02x:%02x:%02x:%02x:%02x ch=%u band=%u rssi=%d body=%u probe=%u ssid=%s",
+                    i + 1u,
+                    (uint32_t)dev->W5B.Bss[i].bssid[0],
+                    (uint32_t)dev->W5B.Bss[i].bssid[1],
+                    (uint32_t)dev->W5B.Bss[i].bssid[2],
+                    (uint32_t)dev->W5B.Bss[i].bssid[3],
+                    (uint32_t)dev->W5B.Bss[i].bssid[4],
+                    (uint32_t)dev->W5B.Bss[i].bssid[5],
+                    dev->W5B.Bss[i].channel, dev->W5B.Bss[i].band,
+                    dev->W5B.Bss[i].rssi, dev->W5B.Bss[i].body_len,
+                    (uint32_t)dev->W5B.Bss[i].is_probe, text);
+        }
+    }
+    wf_logf("mtkwifi: W5B scan done ok bss=%u aps=%u frames=%u 2g=%u 5g=%u seq=%u",
+            dev->W5B.BssCount, w3->ap_count, w3->frames_seen,
+            w3->band_unique_2g, w3->band_unique_5g,
+            c->w3.scan_active_seq);
+    return 1;
+}
+
+static void wf_w5b_cleanup_hw(PMTK_WIFI_DEVICE dev)
+{
+    WIFI_RUN_CTX *c = &dev->Run;
+    MTK_WIFI_W3_RESULT *w3 = &dev->LastResultW3;
+    MTK_WIFI_W2_RESULT *w2 = &w3->w2;
+    int pinmux_ok = 1;
+
+    dev->W5B.Active = 0;
+    dev->W5B.BootOk = 0;
+    dev->W5B.ScanAbort = 1;
+    if (c->res != NULL || c->w2res != NULL) {
+        (void)wf_w2_cleanup(c);
+        wf_pmif_sync(c);
+        pinmux_ok = wf_w3_pinmux_restore(c);
+        wf_w2_free_buffers(c);
+        wf_unmap_all(c);
+        wf_logf("mtkwifi: W5B cleanup done cleanup=%u pinmux=%d",
+                w2->cleanup_ok, pinmux_ok);
+    } else {
+        wf_w2_free_buffers(c);
+        wf_unmap_all(c);
+    }
+    wf_zero(c, sizeof(*c));
+    dev->W5B.ScanAbort = 0;
+    dev->W5B.LastScanOk = 0;
+    dev->W5B.LastScanAborted = 0;
+    dev->W5B.BssCount = 0;
+}
+
+int mtk_wifi_core_w5b_start(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    int ok;
+
+    if (dev == NULL) return 0;
+    if (dev->W5B.Active != 0 && dev->W5B.BootOk != 0) return 1;
+    if (__sync_val_compare_and_swap(&dev->Busy, 0, 1) != 0) return 0;
+    ok = wf_w5b_boot_core(dev);
+    __sync_lock_release(&dev->Busy);
+    return ok;
+}
+
+int mtk_wifi_core_w5b_scan(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    int ok;
+
+    if (dev == NULL || dev->W5B.Active == 0 || dev->W5B.BootOk == 0) {
+        return 0;
+    }
+    if (__sync_val_compare_and_swap(&dev->Busy, 0, 1) != 0) {
+        dev->W5B.LastScanOk = 0;
+        dev->W5B.LastScanStage = MTK_WIFI_W3_STAGE_SCAN_WAIT;
+        dev->W5B.LastScanDetail = 0xB000u;
+        return 0;
+    }
+    ok = wf_w5b_scan_core(dev);
+    __sync_lock_release(&dev->Busy);
+    return ok;
+}
+
+void mtk_wifi_core_w5b_abort_scan(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    if (dev != NULL && dev->W5B.Active != 0) {
+        dev->W5B.ScanAbort = 1;
+        wf_logf("mtkwifi: W5B scan abort requested");
+    }
+}
+
+void mtk_wifi_core_w5b_clear_scan_abort(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    if (dev != NULL) dev->W5B.ScanAbort = 0;
+}
+
+int mtk_wifi_core_w5b_scan_aborted(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    return (dev != NULL && dev->W5B.LastScanAborted != 0) ? 1 : 0;
+}
+
+uint32_t mtk_wifi_core_w5b_bss_count(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    return dev != NULL ? dev->W5B.BssCount : 0u;
+}
+
+int mtk_wifi_core_w5b_get_bss(uint32_t index,
+                              MTK_WIFI_W5B_BSS_INFO *info,
+                              uint8_t *body, uint32_t body_cap,
+                              uint32_t *body_len_out)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    WF_W5B_BSS *e;
+
+    if (dev == NULL || info == NULL || index >= dev->W5B.BssCount) {
+        return 0;
+    }
+    e = &dev->W5B.Bss[index];
+    if (e->valid == 0u) return 0;
+    wf_zero(info, sizeof(*info));
+    wf_copy(info->bssid, e->bssid, 6u);
+    info->is_probe = e->is_probe;
+    info->channel = e->channel;
+    info->band = e->band;
+    info->rssi = e->rssi;
+    info->ssid_len = e->ssid_len;
+    if (e->ssid_len != 0u) wf_copy(info->ssid, e->ssid, e->ssid_len);
+    info->body_len = e->body_len;
+    if (body_len_out != NULL) *body_len_out = e->body_len;
+    if (body_cap < e->body_len) return 0;
+    if (body != NULL && e->body_len != 0u) {
+        wf_copy(body, e->body, e->body_len);
+    }
+    return 1;
+}
+
+void mtk_wifi_core_w5b_stop(void)
+{
+    PMTK_WIFI_DEVICE dev = g_WifiDevPtr;
+    if (dev == NULL) return;
+    (void)wf_wait_busy_idle(dev);
+    if (dev->W5B.Active != 0 || dev->W5B.BootOk != 0 ||
+        dev->Run.res != NULL || dev->Run.w2res != NULL) {
+        wf_logf("mtkwifi: W5B stop");
+        wf_w5b_cleanup_hw(dev);
+    }
+}
+
 /* NDIS bridge exports ------------------------------------------------ */
 void mtk_wifi_core_set_ndis_hooks(void *context, MTK_WIFI_NDIS_RX_CB rx_cb,
                                   MTK_WIFI_NDIS_LINK_CB link_cb)
@@ -8869,6 +9461,7 @@ void mtk_wifi_core_unload(void)
     dev->Unloading = 1;
     (void)wf_wait_busy_idle(dev);
     (void)wf_w5_disconnect_core(dev);
+    mtk_wifi_core_w5b_stop();
     g_NdisHookCtx = NULL;
     g_NdisRxCb = NULL;
     g_NdisLinkCb = NULL;
