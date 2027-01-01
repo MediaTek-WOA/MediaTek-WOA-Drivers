@@ -7,3 +7,5 @@ build/
 *.cer
 *.dll
 *.map
+
+*.cat
