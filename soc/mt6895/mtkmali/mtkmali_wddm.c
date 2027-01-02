@@ -139,7 +139,7 @@
  * so this interface is retained for completeness but does not affect normal
  * KMDOD instances; Rev11 addresses the fatal status through WDDMVersion.
  */
-#define MTK_WDDM_ENABLE_VSYNC_DDI    0
+#define MTK_WDDM_ENABLE_VSYNC_DDI    1
 #define MTK_WDDM_ENABLE_POINTER_DDI  1
 #define MTK_WDDM_REPORTED_VERSION    DXGKDDI_WDDMv2_3
 
@@ -185,6 +185,7 @@ extern VOID     MtkMaliWddmDeleteControlDevice(VOID);
 #define DSI_RACK                0x084U
 #define DSI_CMDQ0               0xD00U
 #define DSI_CMDQ1               0xD04U
+#define DSI_CMDQ2               0xD08U
 
 #define DSI_LPRX_RD_RDY         (1U << 0)
 #define DSI_CMD_DONE            (1U << 1)
@@ -219,21 +220,36 @@ extern VOID     MtkMaliWddmDeleteControlDevice(VOID);
 #define MTK_MAX_RAW             4095U
 #define MTK_DEFAULT_NITS        200U
 
-/* 60 Hz in 100 ns units: 16,666.7 us */
-#define MTK_VSYNC_PERIOD_100NS  (-166667LL)
+/* Panel timing: active 1080x2400, total 1180x2428 at 60/90/120 Hz. */
+#define MTK_PANEL_ACTIVE_CX          1080U
+#define MTK_PANEL_ACTIVE_CY          2400U
+#define MTK_PANEL_TOTAL_CX           1180U
+#define MTK_PANEL_TOTAL_CY           2428U
+#define MTK_PANEL_REFRESH_COUNT      3U
+#define MTK_PANEL_DEFAULT_REFRESH_HZ 60U
+#define MTK_PANEL_HSYNC_DEN          1U
+#define MTK_PANEL_VSYNC_DEN          1U
 
-/* Panel native 60 Hz timing, matching g_MtkPanelEdid's first DTD:
- * active 1080x2400, total 1180x2428, HSync 145680 Hz (145680 * 1180 =
- * 171,902,400), PixelRate 171,902,400 Hz (1180 * 2428 * 60). */
-#define MTK_PANEL_ACTIVE_CX     1080U
-#define MTK_PANEL_ACTIVE_CY     2400U
-#define MTK_PANEL_TOTAL_CX      1180U
-#define MTK_PANEL_TOTAL_CY      2428U
-#define MTK_PANEL_VSYNC_NUM     60U
-#define MTK_PANEL_VSYNC_DEN     1U
-#define MTK_PANEL_HSYNC_NUM     145680U
-#define MTK_PANEL_HSYNC_DEN     1U
-#define MTK_PANEL_PIXEL_RATE    171902400ULL
+static const ULONG g_MtkPanelRefreshHz[MTK_PANEL_REFRESH_COUNT] = {
+    60U, 90U, 120U
+};
+static const ULONG g_MtkPanelHsyncHz[MTK_PANEL_REFRESH_COUNT] = {
+    145680U, 218520U, 291360U
+};
+static const SIZE_T g_MtkPanelPixelRate[MTK_PANEL_REFRESH_COUNT] = {
+    171902400ULL, 257853600ULL, 343804800ULL
+};
+
+static ULONG MtkPanelRefreshIndex(ULONG RefreshHz)
+{
+    ULONG Index;
+    for (Index = 0; Index < MTK_PANEL_REFRESH_COUNT; Index++) {
+        if (g_MtkPanelRefreshHz[Index] == RefreshHz) {
+            return Index;
+        }
+    }
+    return 0xFFFFFFFFU;
+}
 
 /* ---- logging helpers ---- */
 
@@ -416,6 +432,18 @@ typedef struct _MTK_WDDM_DEV {
     LARGE_INTEGER LastVsyncQpc;
     LONGLONG QpcFreq;
     volatile LONG VsyncCount;
+    /* Rev18: PASSIVE VSync notification worker and panel refresh state. */
+    KEVENT VsyncWake;
+    KEVENT VsyncStopEvent;
+    HANDLE VsyncThreadHandle;
+    PVOID VsyncThreadObject;
+    volatile LONG VsyncStop;
+    volatile LONG VsyncNotifyEnabled;
+    volatile LONG VsyncNotifyOkCount;
+    volatile LONG VsyncTimerResRaised;
+    volatile ULONG ActiveRefreshHz;
+    BOOLEAN RefreshProgrammed;
+    ULONG RefreshSwitchCount;
 } MTK_WDDM_DEV;
 
 /* ---- brightness hardware (ported from verified mtkbl.c) ---- */
@@ -443,6 +471,51 @@ static BOOLEAN MtkDsiWaitIdle(volatile ULONG *Dsi, ULONG TimeoutUs)
             TimeoutUs -= Step;
         }
     }
+}
+
+/* Send one MIPI-DSI DCS packet (short or long) through DSI0 CMDQ.
+ * Layout matches MTK mtk_dsi_cmdq(): word0 = (len<<16)|(type<<8)|config,
+ * payload bytes start at CMDQ0+4 for long packets; len<=2 is a short packet. */
+static NTSTATUS MtkDsiSendPacket(volatile ULONG *Dsi, const UINT8 *Data, ULONG Len)
+{
+    ULONG Words[4];
+    ULONG WordCount;
+    ULONG SizeReg;
+    ULONG Index;
+
+    if (Dsi == NULL || Data == NULL || Len == 0 || Len > 6) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    MtkMemZero(Words, sizeof(Words));
+    if (Len > 2) {
+        Words[0] = (Len << 16) | (0x39U << 8) | 0x02U;
+        WordCount = 1U + (Len + 3U) / 4U;
+        for (Index = 0; Index < Len; Index++) {
+            Words[1U + (Index / 4U)] |= ((ULONG)Data[Index]) << ((Index % 4U) * 8U);
+        }
+    } else {
+        ULONG Type = (Len == 1U) ? 0x05U : 0x15U;
+        Words[0] = ((ULONG)Data[0] << 16) | (Type << 8);
+        if (Len == 2U) {
+            Words[0] |= ((ULONG)Data[1] << 24);
+        }
+        WordCount = 1U;
+    }
+    if (!MtkDsiWaitIdle(Dsi, 30000U)) {
+        return STATUS_IO_TIMEOUT;
+    }
+    for (Index = 0; Index < WordCount; Index++) {
+        MtkRegWrite32(Dsi, DSI_CMDQ0 + (Index * 4U), Words[Index]);
+    }
+    SizeReg = MtkRegRead32(Dsi, DSI_CMDQ_SIZE);
+    MtkRegWrite32(Dsi, DSI_CMDQ_SIZE,
+                  (SizeReg & ~0xFFU) | WordCount | DSI_CMDQ_SIZE_SEL);
+    MtkRegWrite32(Dsi, DSI_START, 0U);
+    MtkRegWrite32(Dsi, DSI_START, 1U);
+    if (!MtkDsiWaitIdle(Dsi, 30000U)) {
+        return STATUS_IO_TIMEOUT;
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS MtkBrightnessWriteRawLocked(MTK_WDDM_DEV *Dev, ULONG Level)
@@ -529,6 +602,173 @@ static NTSTATUS MtkBrightnessWriteRawLocked(MTK_WDDM_DEV *Dev, ULONG Level)
     Dev->LastSuspendOk = SuspendOk;
     Dev->LastDsiOk = DsiOk;
     return Status;
+}
+
+/* MTK panel m9_42_02_0a DSC CMD: GIR-off refresh-rate sequences
+ * (panel driver giroff_60HZ / giroff_90HZ / giroff_120HZ). */
+typedef struct _MTK_PANEL_DCS_CMD {
+    UINT8 Len;
+    UINT8 Data[6];
+} MTK_PANEL_DCS_CMD;
+
+static const MTK_PANEL_DCS_CMD g_MtkPanelSeq60Off[] = {
+    { 2, { 0x2F, 0x03 } },
+    { 2, { 0x5F, 0x01 } },
+    { 6, { 0xF0, 0x55, 0xAA, 0x52, 0x08, 0x00 } },
+    { 2, { 0x6F, 0x0A } },
+    { 2, { 0xC0, 0x00 } },
+    { 6, { 0xF0, 0x55, 0xAA, 0x52, 0x08, 0x02 } },
+    { 2, { 0xCC, 0x30 } },
+    { 2, { 0xCE, 0x01 } },
+    { 2, { 0xCC, 0x00 } },
+};
+
+static const MTK_PANEL_DCS_CMD g_MtkPanelSeq90Off[] = {
+    { 2, { 0x2F, 0x04 } },
+    { 2, { 0x5F, 0x01 } },
+    { 6, { 0xF0, 0x55, 0xAA, 0x52, 0x08, 0x00 } },
+    { 2, { 0x6F, 0x0B } },
+    { 2, { 0xC0, 0x80 } },
+    { 6, { 0xF0, 0x55, 0xAA, 0x52, 0x08, 0x02 } },
+    { 2, { 0xCC, 0x30 } },
+    { 2, { 0xCE, 0x01 } },
+    { 2, { 0xCC, 0x00 } },
+};
+
+static const MTK_PANEL_DCS_CMD g_MtkPanelSeq120Off[] = {
+    { 2, { 0x2F, 0x02 } },
+    { 2, { 0x5F, 0x01 } },
+    { 6, { 0xF0, 0x55, 0xAA, 0x52, 0x08, 0x00 } },
+    { 2, { 0x6F, 0x09 } },
+    { 2, { 0xC0, 0x20 } },
+    { 6, { 0xF0, 0x55, 0xAA, 0x52, 0x08, 0x02 } },
+    { 2, { 0xCC, 0x30 } },
+    { 2, { 0xCE, 0x01 } },
+    { 2, { 0xCC, 0x00 } },
+};
+
+/* Called with BrightnessLock held.  Suspends the GCE frame-trigger thread
+ * around the DSI command sequence and always resumes it. */
+static NTSTATUS MtkPanelProgramRefreshLocked(MTK_WDDM_DEV *Dev, ULONG RefreshHz)
+{
+    const MTK_PANEL_DCS_CMD *Seq = NULL;
+    ULONG Count = 0;
+    volatile ULONG *Dsi;
+    volatile ULONG *GceThr;
+    BOOLEAN Suspended = FALSE;
+    ULONG WaitedTe = 0;
+    ULONG SuspendOk = 0;
+    ULONG ThrEn;
+    ULONG Waited;
+    ULONG Index;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (Dev == NULL || !Dev->BrightnessHwReady ||
+        Dev->DsiRegs == NULL || Dev->GceRegs == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (RefreshHz == 60U) {
+        Seq = g_MtkPanelSeq60Off;
+        Count = sizeof(g_MtkPanelSeq60Off) / sizeof(g_MtkPanelSeq60Off[0]);
+    } else if (RefreshHz == 90U) {
+        Seq = g_MtkPanelSeq90Off;
+        Count = sizeof(g_MtkPanelSeq90Off) / sizeof(g_MtkPanelSeq90Off[0]);
+    } else if (RefreshHz == 120U) {
+        Seq = g_MtkPanelSeq120Off;
+        Count = sizeof(g_MtkPanelSeq120Off) / sizeof(g_MtkPanelSeq120Off[0]);
+    } else {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Dsi = Dev->DsiRegs;
+    GceThr = (volatile ULONG *)((volatile UCHAR *)Dev->GceRegs +
+                                GCE_THR_OFFSET(GCE_LOOP_THREAD));
+    ThrEn = MtkRegRead32(GceThr, GCE_THR_ENABLE_TASK);
+    if ((ThrEn & GCE_THR_ENABLED) != 0) {
+        for (Waited = 0; Waited < 50000U; Waited += 50U) {
+            ULONG Wt = MtkRegRead32(GceThr, GCE_THR_WAIT_TOKEN);
+            if ((Wt & (GCE_THR_IS_WAITING | GCE_EVENT_MASK)) ==
+                (GCE_THR_IS_WAITING | GCE_EVENT_TE)) {
+                WaitedTe = 1;
+                break;
+            }
+            KeStallExecutionProcessor(50U);
+        }
+        MtkRegWrite32(GceThr, GCE_THR_SUSPEND_TASK, 1U);
+        Suspended = TRUE;
+        for (Waited = 0; Waited < 2000U; Waited += 10U) {
+            if ((MtkRegRead32(GceThr, GCE_THR_CURR_STATUS) &
+                 GCE_THR_SUSPENDED) != 0) {
+                SuspendOk = 1;
+                break;
+            }
+            KeStallExecutionProcessor(10U);
+        }
+    } else {
+        SuspendOk = 1;
+    }
+
+    if (!MtkDsiWaitIdle(Dsi, 30000U)) {
+        Status = STATUS_IO_TIMEOUT;
+    }
+    for (Index = 0; NT_SUCCESS(Status) && Index < Count; Index++) {
+        Status = MtkDsiSendPacket(Dsi, Seq[Index].Data, Seq[Index].Len);
+        if (NT_SUCCESS(Status)) {
+            KeStallExecutionProcessor(100U);
+        }
+    }
+    if (Suspended) {
+        MtkRegWrite32(GceThr, GCE_THR_SUSPEND_TASK, 0U);
+    }
+    Dev->LastWaitedTe = WaitedTe;
+    Dev->LastSuspendOk = SuspendOk;
+    Dev->LastDsiOk = NT_SUCCESS(Status) ? 1U : 0U;
+    if (NT_SUCCESS(Status)) {
+        Dev->ActiveRefreshHz = RefreshHz;
+        Dev->RefreshProgrammed = TRUE;
+        Dev->RefreshSwitchCount++;
+    }
+    return Status;
+}
+
+static VOID MtkPanelApplyRefresh(MTK_WDDM_DEV *Dev, ULONG RefreshHz)
+{
+    ULONG PrevHz;
+    ULONG Switches;
+    NTSTATUS Status;
+    BOOLEAN Needed;
+    char Buf[256];
+    MTK_LINE L;
+
+    if (Dev == NULL) {
+        return;
+    }
+    if (RefreshHz != 60U && RefreshHz != 90U && RefreshHz != 120U) {
+        RefreshHz = MTK_PANEL_DEFAULT_REFRESH_HZ;
+    }
+    PrevHz = Dev->ActiveRefreshHz;
+    Needed = (!Dev->RefreshProgrammed || PrevHz != RefreshHz);
+    Status = STATUS_SUCCESS;
+    if (Needed) {
+        ExAcquireFastMutex(&Dev->BrightnessLock);
+        Status = MtkPanelProgramRefreshLocked(Dev, RefreshHz);
+        ExReleaseFastMutex(&Dev->BrightnessLock);
+    }
+    Dev->ActiveRefreshHz = RefreshHz;
+    Switches = Dev->RefreshSwitchCount;
+    MtkLineInit(&L, Buf, sizeof(Buf));
+    MtkLineStr(&L, "mtkmali: WDDM panel refresh hz=");
+    MtkLineDec(&L, RefreshHz);
+    MtkLineStr(&L, " prev=");
+    MtkLineDec(&L, PrevHz);
+    MtkLineStr(&L, " needed=");
+    MtkLineDec(&L, Needed ? 1U : 0U);
+    MtkLineStr(&L, " status=");
+    MtkLineHex(&L, (ULONG)Status);
+    MtkLineStr(&L, " switches=");
+    MtkLineDec(&L, Switches);
+    MtkLineStr(&L, "\r\n");
+    MtkLogLine(&L);
 }
 
 static ULONG MtkRawFromNits(ULONG Nits)
@@ -1666,71 +1906,213 @@ static const char *MtkSampleKind(const MTK_SURFACE_SAMPLE *Sample)
     return "MIX";
 }
 
-/* ---- VSync emulation (60 Hz timer -> DxgkCbNotifyInterrupt at DIRQL) ---- */
+/* ---- VSync notification worker (PASSIVE thread -> DIRQL callback) ----
+ * Mirrors the KMDOD sample pattern: the worker thread calls
+ * DxgkCbSynchronizeExecution, whose DIRQL callback calls
+ * DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DISPLAYONLY_VSYNC) and queues the
+ * display DPC.  It runs at the selected 60/90/120 Hz panel cadence. */
 
-typedef struct _MTK_VSYNC_CONTEXT {
+typedef struct _MTK_VSYNC_NOTIFY_CTX {
     MTK_WDDM_DEV *Dev;
-} MTK_VSYNC_CONTEXT;
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA Data;
+} MTK_VSYNC_NOTIFY_CTX;
+
+static ULONG MtkVsyncCurrentHz(MTK_WDDM_DEV *Dev)
+{
+    ULONG Hz;
+    if (Dev == NULL) {
+        return MTK_PANEL_DEFAULT_REFRESH_HZ;
+    }
+    Hz = Dev->ActiveRefreshHz;
+    if (Hz != 60U && Hz != 90U && Hz != 120U) {
+        Hz = MTK_PANEL_DEFAULT_REFRESH_HZ;
+    }
+    return Hz;
+}
 
 static BOOLEAN MtkVsyncNotifyAtDirql(PVOID Context)
 {
-    MTK_VSYNC_CONTEXT *Ctx = (MTK_VSYNC_CONTEXT *)Context;
-    MTK_WDDM_DEV *Dev = Ctx->Dev;
-    DXGKARGCB_NOTIFY_INTERRUPT_DATA Data;
-    LARGE_INTEGER Now;
+    MTK_VSYNC_NOTIFY_CTX *N = (MTK_VSYNC_NOTIFY_CTX *)Context;
+    MTK_WDDM_DEV *Dev;
 
-    if (Dev == NULL || Dev->Dxgk.DxgkCbNotifyInterrupt == NULL) {
+    if (N == NULL || N->Dev == NULL) {
         return FALSE;
     }
-    MtkMemZero(&Data, sizeof(Data));
-    Data.InterruptType = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
-    Data.DisplayOnlyVsync.VidPnTargetId = 0;
-
-    Now = KeQueryPerformanceCounter(NULL);
-    Dev->LastVsyncQpc = Now;
-
-    Dev->Dxgk.DxgkCbNotifyInterrupt(Dev->Dxgk.DeviceHandle, &Data);
+    Dev = N->Dev;
+    if (Dev->Dxgk.DxgkCbNotifyInterrupt == NULL ||
+        Dev->Dxgk.DeviceHandle == NULL) {
+        return FALSE;
+    }
+    N->Data.InterruptType = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
+    N->Data.DisplayOnlyVsync.VidPnTargetId = 0;
+    Dev->Dxgk.DxgkCbNotifyInterrupt(Dev->Dxgk.DeviceHandle, &N->Data);
     if (Dev->Dxgk.DxgkCbQueueDpc != NULL) {
         (void)Dev->Dxgk.DxgkCbQueueDpc(Dev->Dxgk.DeviceHandle);
     }
+    Dev->LastVsyncQpc = KeQueryPerformanceCounter(NULL);
     InterlockedIncrement(&Dev->VsyncCount);
     return TRUE;
 }
 
-static VOID MtkVsyncTimerDpc(PKDPC Dpc, PVOID DeferredContext,
-                             PVOID SystemArgument1, PVOID SystemArgument2)
+static VOID MtkVsyncWorker(PVOID Context)
 {
-    MTK_WDDM_DEV *Dev = (MTK_WDDM_DEV *)DeferredContext;
-    MTK_VSYNC_CONTEXT Ctx;
-    LARGE_INTEGER Due;
-    BOOLEAN Ret = FALSE;
-    NTSTATUS Status;
+    MTK_WDDM_DEV *Dev = (MTK_WDDM_DEV *)Context;
 
-    UNREFERENCED_PARAMETER(Dpc);
-    UNREFERENCED_PARAMETER(SystemArgument1);
-    UNREFERENCED_PARAMETER(SystemArgument2);
-
-    if (Dev == NULL || InterlockedCompareExchange(&Dev->VsyncEnabled, 0, 0) == 0) {
+    if (Dev == NULL) {
+        PsTerminateSystemThread(STATUS_SUCCESS);
         return;
     }
-    InterlockedIncrement(&Dev->VsyncDpcCount);
-
-    Ctx.Dev = Dev;
-    if (Dev->Dxgk.DxgkCbSynchronizeExecution != NULL &&
-        Dev->Dxgk.DeviceHandle != NULL) {
-        Status = Dev->Dxgk.DxgkCbSynchronizeExecution(
-            Dev->Dxgk.DeviceHandle, MtkVsyncNotifyAtDirql, &Ctx, 0, &Ret);
-        if (!NT_SUCCESS(Status) || !Ret) {
-            InterlockedIncrement(&Dev->VsyncSyncFailCount);
+    while (InterlockedCompareExchange(&Dev->VsyncStop, 0, 0) == 0) {
+        if (InterlockedCompareExchange(&Dev->VsyncNotifyEnabled, 0, 0) == 0) {
+            KeWaitForSingleObject(&Dev->VsyncWake, Executive, KernelMode,
+                                  FALSE, NULL);
+            continue;
         }
-    } else {
-        InterlockedIncrement(&Dev->VsyncSyncFailCount);
-    }
+        {
+            MTK_VSYNC_NOTIFY_CTX N;
+            BOOLEAN Ret = FALSE;
+            NTSTATUS Status = STATUS_UNSUCCESSFUL;
+            LARGE_INTEGER Freq;
+            LARGE_INTEGER Anchor;
+            LARGE_INTEGER Target;
+            LONGLONG QpcFreq;
+            LONGLONG Period;
+            ULONG Hz;
 
-    if (InterlockedCompareExchange(&Dev->VsyncEnabled, 0, 0) != 0) {
-        Due.QuadPart = MTK_VSYNC_PERIOD_100NS;
-        KeSetTimer(&Dev->VsyncTimer, Due, &Dev->VsyncDpc);
+            MtkMemZero(&N, sizeof(N));
+            N.Dev = Dev;
+            if (Dev->Dxgk.DxgkCbSynchronizeExecution != NULL &&
+                Dev->Dxgk.DeviceHandle != NULL) {
+                Status = Dev->Dxgk.DxgkCbSynchronizeExecution(
+                    Dev->Dxgk.DeviceHandle, MtkVsyncNotifyAtDirql,
+                    &N, 0, &Ret);
+            }
+            if (!NT_SUCCESS(Status) || !Ret) {
+                LONG Fails = InterlockedIncrement(&Dev->VsyncSyncFailCount);
+                if (Fails <= 4) {
+                    char Buf[224];
+                    MTK_LINE L;
+                    MtkLineInit(&L, Buf, sizeof(Buf));
+                    MtkLineStr(&L, "mtkmali: WDDM vsync notify FAIL status=");
+                    MtkLineHex(&L, (ULONG)Status);
+                    MtkLineStr(&L, " ret=");
+                    MtkLineDec(&L, Ret ? 1U : 0U);
+                    MtkLineStr(&L, " fails=");
+                    MtkLineDec(&L, (ULONG)Fails);
+                    MtkLineStr(&L, "\r\n");
+                    MtkLogLine(&L);
+                }
+            } else {
+                LONG Ok = InterlockedIncrement(&Dev->VsyncNotifyOkCount);
+                if (Ok <= 2 || (Ok % 600) == 0) {
+                    char Buf[224];
+                    MTK_LINE L;
+                    MtkLineInit(&L, Buf, sizeof(Buf));
+                    MtkLineStr(&L, "mtkmali: WDDM vsync notify ok=");
+                    MtkLineDec(&L, (ULONG)Ok);
+                    MtkLineStr(&L, " hz=");
+                    MtkLineDec(&L, MtkVsyncCurrentHz(Dev));
+                    MtkLineStr(&L, " fails=");
+                    MtkLineDec(&L, (ULONG)InterlockedCompareExchange(
+                        &Dev->VsyncSyncFailCount, 0, 0));
+                    MtkLineStr(&L, "\r\n");
+                    MtkLogLine(&L);
+                }
+            }
+            Anchor = KeQueryPerformanceCounter(&Freq);
+            QpcFreq = (Freq.QuadPart > 0) ? Freq.QuadPart : 1;
+            Hz = MtkVsyncCurrentHz(Dev);
+            Period = QpcFreq / (LONGLONG)Hz;
+            if (Period < 1) {
+                Period = 1;
+            }
+            Target.QuadPart = Anchor.QuadPart + Period;
+            while (InterlockedCompareExchange(&Dev->VsyncStop, 0, 0) == 0 &&
+                   InterlockedCompareExchange(&Dev->VsyncNotifyEnabled, 0, 0) != 0) {
+                LARGE_INTEGER Now = KeQueryPerformanceCounter(&Freq);
+                LONGLONG Rem = Target.QuadPart - Now.QuadPart;
+                ULONGLONG RemUs;
+                if (Rem <= 0) {
+                    break;
+                }
+                RemUs = ((ULONGLONG)Rem * 1000000ULL) /
+                        (ULONGLONG)QpcFreq;
+                if (RemUs > 400ULL) {
+                    LONGLONG DelayUs = (LONGLONG)RemUs - 300LL;
+                    LARGE_INTEGER Iv;
+                    if (DelayUs > 1000LL) {
+                        DelayUs = 1000LL;
+                    }
+                    Iv.QuadPart = -(DelayUs * 10LL);
+                    (void)KeDelayExecutionThread(KernelMode, FALSE, &Iv);
+                } else {
+                    ULONG SpinUs = (ULONG)RemUs;
+                    if (SpinUs < 20U) {
+                        SpinUs = 20U;
+                    }
+                    KeStallExecutionProcessor(SpinUs);
+                }
+            }
+        }
     }
+    KeSetEvent(&Dev->VsyncStopEvent, IO_NO_INCREMENT, FALSE);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID MtkVsyncNotifyEnable(MTK_WDDM_DEV *Dev)
+{
+    if (Dev == NULL) {
+        return;
+    }
+    if (InterlockedCompareExchange(&Dev->VsyncTimerResRaised, 0, 0) == 0) {
+        (void)ExSetTimerResolution(5000U, TRUE);
+        InterlockedExchange(&Dev->VsyncTimerResRaised, 1);
+    }
+    InterlockedExchange(&Dev->VsyncNotifyEnabled, 1);
+    KeSetEvent(&Dev->VsyncWake, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID MtkVsyncNotifyDisable(MTK_WDDM_DEV *Dev)
+{
+    if (Dev == NULL) {
+        return;
+    }
+    InterlockedExchange(&Dev->VsyncNotifyEnabled, 0);
+    if (InterlockedCompareExchange(&Dev->VsyncTimerResRaised, 0, 0) != 0) {
+        InterlockedExchange(&Dev->VsyncTimerResRaised, 0);
+        (void)ExSetTimerResolution(5000U, FALSE);
+    }
+    KeSetEvent(&Dev->VsyncWake, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID MtkVsyncThreadStart(MTK_WDDM_DEV *Dev)
+{
+    HANDLE ThreadHandle = NULL;
+    PVOID ThreadObject = NULL;
+    NTSTATUS Status;
+
+    if (Dev == NULL || Dev->VsyncThreadObject != NULL) {
+        return;
+    }
+    InterlockedExchange(&Dev->VsyncStop, 0);
+    InterlockedExchange(&Dev->VsyncNotifyEnabled, 0);
+    KeClearEvent(&Dev->VsyncStopEvent);
+    KeClearEvent(&Dev->VsyncWake);
+    Status = PsCreateSystemThread(&ThreadHandle, THREAD_ALL_ACCESS, NULL,
+                                  NULL, NULL, MtkVsyncWorker, Dev);
+    if (!NT_SUCCESS(Status) || ThreadHandle == NULL) {
+        MtkMaliWddmLog("mtkmali: WDDM vsync thread create FAILED\r\n");
+        return;
+    }
+    Status = ObReferenceObjectByHandle(ThreadHandle, THREAD_ALL_ACCESS, NULL,
+                                       KernelMode, &ThreadObject, NULL);
+    (void)ZwClose(ThreadHandle);
+    if (!NT_SUCCESS(Status) || ThreadObject == NULL) {
+        MtkMaliWddmLog("mtkmali: WDDM vsync thread reference FAILED\r\n");
+        return;
+    }
+    Dev->VsyncThreadObject = ThreadObject;
+    MtkMaliWddmLog("mtkmali: WDDM vsync thread started\r\n");
 }
 
 static VOID MtkVsyncStop(MTK_WDDM_DEV *Dev)
@@ -1738,10 +2120,15 @@ static VOID MtkVsyncStop(MTK_WDDM_DEV *Dev)
     if (Dev == NULL) {
         return;
     }
-    InterlockedExchange(&Dev->VsyncEnabled, 0);
-    KeCancelTimer(&Dev->VsyncTimer);
-    KeFlushQueuedDpcs();
-    KeCancelTimer(&Dev->VsyncTimer);
+    MtkVsyncNotifyDisable(Dev);
+    InterlockedExchange(&Dev->VsyncStop, 1);
+    KeSetEvent(&Dev->VsyncWake, IO_NO_INCREMENT, FALSE);
+    if (Dev->VsyncThreadObject != NULL) {
+        (void)KeWaitForSingleObject(Dev->VsyncThreadObject, Executive,
+                                    KernelMode, FALSE, NULL);
+        ObDereferenceObject(Dev->VsyncThreadObject);
+        Dev->VsyncThreadObject = NULL;
+    }
 }
 
 /* ---- common helpers ---- */
@@ -1818,8 +2205,15 @@ static NTSTATUS MtkDdiAddDevice(PDEVICE_OBJECT PhysicalDeviceObject,
     Dev->Removed = 0;
     Dev->QpcFreq = 1;
     ExInitializeFastMutex(&Dev->BrightnessLock);
-    KeInitializeTimer(&Dev->VsyncTimer);
-    KeInitializeDpc(&Dev->VsyncDpc, MtkVsyncTimerDpc, Dev);
+    KeInitializeEvent(&Dev->VsyncWake, NotificationEvent, FALSE);
+    KeInitializeEvent(&Dev->VsyncStopEvent, NotificationEvent, FALSE);
+    Dev->ActiveRefreshHz = MTK_PANEL_DEFAULT_REFRESH_HZ;
+    Dev->RefreshProgrammed = FALSE;
+    Dev->RefreshSwitchCount = 0;
+    InterlockedExchange(&Dev->VsyncStop, 0);
+    InterlockedExchange(&Dev->VsyncNotifyEnabled, 0);
+    InterlockedExchange(&Dev->VsyncNotifyOkCount, 0);
+    InterlockedExchange(&Dev->VsyncTimerResRaised, 0);
 
     *MiniportDeviceContext = Dev;
     return STATUS_SUCCESS;
@@ -1938,6 +2332,10 @@ static NTSTATUS MtkDdiStartDevice(PVOID MiniportDeviceContext,
     Dev->VsyncEnableCount = 0;
     Dev->VsyncDisableCount = 0;
     Dev->VsyncDpcCount = 0;
+    Dev->VsyncNotifyOkCount = 0;
+    Dev->ActiveRefreshHz = MTK_PANEL_DEFAULT_REFRESH_HZ;
+    Dev->RefreshProgrammed = FALSE;
+    Dev->RefreshSwitchCount = 0;
     Freq = KeQueryPerformanceCounter(NULL);
     Dev->QpcFreq = (Freq.QuadPart > 0) ? Freq.QuadPart : 1;
     Dev->LastVsyncQpc = KeQueryPerformanceCounter(NULL);
@@ -1979,6 +2377,7 @@ static NTSTATUS MtkDdiStartDevice(PVOID MiniportDeviceContext,
 
     InterlockedExchange(&Dev->DriverStarted, 1);
     InterlockedExchange(&Dev->VsyncEnabled, 0);
+    MtkVsyncThreadStart(Dev);
 
     MtkLogStartInfo(Dev, "StartDevice OK", &Dev->DispInfo, GpuOk, MapOk);
     if (!Dev->BrightnessHwReady) {
@@ -2273,21 +2672,21 @@ Exit:
 }
 
 /*
- * Built-in 6.67" panel EDID 1.4, 1080x2400 @ 60 Hz (171.90 MHz pixel clock
- * in the DTD's 10 kHz units, 1180x2428 total, hfp/hsw/hbp=20/10/70,
- * vfp/vsw/vbp=20/4/4).  Range limits cover 48-61 Hz V, 30-160 kHz H and a
- * 180 MHz maximum dot clock.  Checksum byte makes the 128-byte base block
- * sum to 0 mod 256.
+ * Built-in panel EDID 1.4 for the real Xiaomi Civi 3 OLED panel
+ * (m9_42_02_0a_dsc_cmd, 1080x2400).  Three DTDs expose 60/90/120 Hz with
+ * total 1180x2428 (hfp/hsw/hbp=40/20/40, vfp/vsw/vbp=10/2/16); the monitor
+ * name descriptor carries the panel model M9_42_02_0A, manufacturer PNP ID
+ * remains XMI.  Checksum makes the 128-byte base block sum to 0 mod 256.
  */
 static const UINT8 g_MtkPanelEdid[128] = {
     0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x61, 0xA9, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
     0x01, 0x24, 0x01, 0x04, 0xA5, 0x06, 0x0D, 0x78, 0x02, 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26,
     0x0F, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x26, 0x43, 0x38, 0x64, 0x40, 0x60, 0x1C, 0x90, 0x14, 0x0A,
-    0x44, 0x04, 0x3C, 0x82, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00, 0xFD, 0x00, 0x30, 0x3D, 0x1E,
-    0xA0, 0x12, 0x00, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xFC, 0x00, 0x79,
-    0x75, 0x65, 0x63, 0x68, 0x75, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5E
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x26, 0x43, 0x38, 0x64, 0x40, 0x60, 0x1C, 0x90, 0x28, 0x14,
+    0xA2, 0x00, 0x44, 0x98, 0x00, 0x00, 0x00, 0x1A, 0xB9, 0x64, 0x38, 0x64, 0x40, 0x60, 0x1C, 0x90,
+    0x28, 0x14, 0xA2, 0x00, 0x44, 0x98, 0x00, 0x00, 0x00, 0x1A, 0x4C, 0x86, 0x38, 0x64, 0x40, 0x60,
+    0x1C, 0x90, 0x28, 0x14, 0xA2, 0x00, 0x44, 0x98, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00, 0xFC,
+    0x00, 0x4D, 0x39, 0x5F, 0x34, 0x32, 0x5F, 0x30, 0x32, 0x5F, 0x30, 0x41, 0x0A, 0x20, 0x00, 0xCC,
 };
 
 static NTSTATUS MtkDdiQueryDeviceDescriptor(PVOID MiniportDeviceContext,
@@ -2954,16 +3353,7 @@ static NTSTATUS MtkAddSingleTargetMode(
     const DXGK_VIDPNTARGETMODESET_INTERFACE *Interface,
     D3DKMDT_HVIDPNTARGETMODESET ModeSet,
     const char *Scope);
-static NTSTATUS MtkSourceModeSetNeedsRebuild(
-    MTK_WDDM_DEV *Dev,
-    const DXGK_VIDPNSOURCEMODESET_INTERFACE *Interface,
-    D3DKMDT_HVIDPNSOURCEMODESET ModeSet,
-    BOOLEAN *NeedsRebuild);
-static NTSTATUS MtkTargetModeSetNeedsRebuild(
-    MTK_WDDM_DEV *Dev,
-    const DXGK_VIDPNTARGETMODESET_INTERFACE *Interface,
-    D3DKMDT_HVIDPNTARGETMODESET ModeSet,
-    BOOLEAN *NeedsRebuild);
+
 static BOOLEAN MtkSourceModeSetWasConsumed(NTSTATUS Status);
 static BOOLEAN MtkTargetModeSetWasConsumed(NTSTATUS Status);
 
@@ -3279,8 +3669,13 @@ static D3DDDI_VIDEO_PRESENT_SOURCE_ID MtkFindSourceForTarget(
 
 static VOID MtkFillPanelVideoSignal(
     MTK_WDDM_DEV *Dev,
-    D3DKMDT_VIDEO_SIGNAL_INFO *Info)
+    D3DKMDT_VIDEO_SIGNAL_INFO *Info,
+    ULONG RefreshHz)
 {
+    ULONG Index = MtkPanelRefreshIndex(RefreshHz);
+    if (Index >= MTK_PANEL_REFRESH_COUNT) {
+        Index = 0;
+    }
     MtkMemZero(Info, sizeof(*Info));
     Info->VideoStandard = D3DKMDT_VSS_OTHER;
     Info->TotalSize.cx = MTK_PANEL_TOTAL_CX;
@@ -3289,25 +3684,22 @@ static VOID MtkFillPanelVideoSignal(
                           Dev->DispInfo.Width : MTK_PANEL_ACTIVE_CX;
     Info->ActiveSize.cy = (Dev->DispInfo.Height != 0) ?
                           Dev->DispInfo.Height : MTK_PANEL_ACTIVE_CY;
-    Info->VSyncFreq.Numerator = MTK_PANEL_VSYNC_NUM;
+    Info->VSyncFreq.Numerator = g_MtkPanelRefreshHz[Index];
     Info->VSyncFreq.Denominator = MTK_PANEL_VSYNC_DEN;
-    Info->HSyncFreq.Numerator = MTK_PANEL_HSYNC_NUM;
+    Info->HSyncFreq.Numerator = g_MtkPanelHsyncHz[Index];
     Info->HSyncFreq.Denominator = MTK_PANEL_HSYNC_DEN;
-    Info->PixelRate = (SIZE_T)MTK_PANEL_PIXEL_RATE;
+    Info->PixelRate = g_MtkPanelPixelRate[Index];
     Info->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
 static VOID MtkFillTargetVideoSignal(
     MTK_WDDM_DEV *Dev,
-    D3DKMDT_VIDEO_SIGNAL_INFO *Info)
+    D3DKMDT_VIDEO_SIGNAL_INFO *Info,
+    ULONG RefreshHz)
 {
-    MtkFillPanelVideoSignal(Dev, Info);
+    MtkFillPanelVideoSignal(Dev, Info, RefreshHz);
 #if !MTK_WDDM_ENABLE_VSYNC_DDI
-    /* Rev13: with GetScanLine/ControlInterrupt unregistered, dxgkrnl
-     * AddModeImpl accepts target timing only when every frequency field is
-     * D3DKMDT_FREQUENCY_NOTSPECIFIED (the BDD/KMDOD sample does the same).
-     * dxgkrnl then uses BLTQUEUE_EMULATED_VSYNC_SOURCE with a 60/1 default
-     * cadence and skips the monitor/target frequency compatibility check. */
+    /* Rev13 fallback with GetScanLine/ControlInterrupt unregistered. */
     Info->VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     Info->VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     Info->HSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
@@ -3320,107 +3712,114 @@ static NTSTATUS MtkAddSingleMonitorMode(
     MTK_WDDM_DEV *Dev,
     const DXGKARG_RECOMMENDMONITORMODES *RecommendMonitorModes)
 {
-    D3DKMDT_MONITOR_SOURCE_MODE *Mode = NULL;
-    NTSTATUS Status;
+    ULONG Index;
+    NTSTATUS FirstStatus = STATUS_SUCCESS;
+    BOOLEAN Added = FALSE;
 
     (void)MtkFindSourceForTarget(RecommendMonitorModes->VideoPresentTargetId, TRUE);
-    Status = RecommendMonitorModes->pMonitorSourceModeSetInterface->pfnCreateNewModeInfo(
-        RecommendMonitorModes->hMonitorSourceModeSet, &Mode);
-    if (!NT_SUCCESS(Status)) {
-        char Buf[224];
-        MTK_LINE L;
-        MtkLineInit(&L, Buf, sizeof(Buf));
-        MtkLineStr(&L, "mtkmali: WDDM RecommendMonitorModes create_status=");
-        MtkLineHex(&L, (ULONG)Status);
-        MtkLineStr(&L, " mode_info=");
-        MtkLineHex(&L, (ULONG)(ULONG_PTR)Mode);
-        MtkLineStr(&L, "\r\n");
-        MtkLogLine(&L);
-        return Status;
-    }
+    for (Index = 0; Index < MTK_PANEL_REFRESH_COUNT; Index++) {
+        D3DKMDT_MONITOR_SOURCE_MODE *Mode = NULL;
+        NTSTATUS Status;
+        ULONG RefreshHz = g_MtkPanelRefreshHz[Index];
 
-    MtkFillPanelVideoSignal(Dev, &Mode->VideoSignalInfo);
-    Mode->Origin = D3DKMDT_MCO_DRIVER;
-    Mode->Preference = D3DKMDT_MP_PREFERRED;
-    Mode->ColorBasis = D3DKMDT_CB_SRGB;
-    Mode->ColorCoeffDynamicRanges.FirstChannel = 8;
-    Mode->ColorCoeffDynamicRanges.SecondChannel = 8;
-    Mode->ColorCoeffDynamicRanges.ThirdChannel = 8;
-    Mode->ColorCoeffDynamicRanges.FourthChannel = 8;
-    {
-        char Buf[448];
-        MTK_LINE L;
-        MtkLineInit(&L, Buf, sizeof(Buf));
-        MtkLineStr(&L, "mtkmali: WDDM monitor mode active=");
-        MtkLineDec(&L, Mode->VideoSignalInfo.ActiveSize.cx);
-        MtkLineStr(&L, "x");
-        MtkLineDec(&L, Mode->VideoSignalInfo.ActiveSize.cy);
-        MtkLineStr(&L, " total=");
-        MtkLineDec(&L, Mode->VideoSignalInfo.TotalSize.cx);
-        MtkLineStr(&L, "x");
-        MtkLineDec(&L, Mode->VideoSignalInfo.TotalSize.cy);
-        MtkLineStr(&L, " vsync=");
-        MtkLineDec(&L, Mode->VideoSignalInfo.VSyncFreq.Numerator);
-        MtkLineStr(&L, "/");
-        MtkLineDec(&L, Mode->VideoSignalInfo.VSyncFreq.Denominator);
-        MtkLineStr(&L, " hsync=");
-        MtkLineDec(&L, Mode->VideoSignalInfo.HSyncFreq.Numerator);
-        MtkLineStr(&L, "/");
-        MtkLineDec(&L, Mode->VideoSignalInfo.HSyncFreq.Denominator);
-        MtkLineStr(&L, " pclk=");
-        MtkLineDec(&L, (ULONG)Mode->VideoSignalInfo.PixelRate);
-        MtkLineStr(&L, " id=");
-        MtkLineDec(&L, (ULONG)Mode->Id);
-        MtkLineStr(&L, " vstd=");
-        MtkLineDec(&L, (ULONG)Mode->VideoSignalInfo.VideoStandard);
-        MtkLineStr(&L, " scan=");
-        MtkLineDec(&L, (ULONG)Mode->VideoSignalInfo.ScanLineOrdering);
-        MtkLineStr(&L, " color=");
-        MtkLineDec(&L, (ULONG)Mode->ColorBasis);
-        MtkLineStr(&L, " coeff=");
-        MtkLineDec(&L, Mode->ColorCoeffDynamicRanges.FirstChannel);
-        MtkLineStr(&L, "/");
-        MtkLineDec(&L, Mode->ColorCoeffDynamicRanges.SecondChannel);
-        MtkLineStr(&L, "/");
-        MtkLineDec(&L, Mode->ColorCoeffDynamicRanges.ThirdChannel);
-        MtkLineStr(&L, "/");
-        MtkLineDec(&L, Mode->ColorCoeffDynamicRanges.FourthChannel);
-        MtkLineStr(&L, " origin=");
-        MtkLineDec(&L, (ULONG)Mode->Origin);
-        MtkLineStr(&L, " pref=");
-        MtkLineDec(&L, (ULONG)Mode->Preference);
-        MtkLineStr(&L, "\r\n");
-        MtkLogLine(&L);
-    }
-
-    Status = RecommendMonitorModes->pMonitorSourceModeSetInterface->pfnAddMode(
-        RecommendMonitorModes->hMonitorSourceModeSet, Mode);
-    {
-        NTSTATUS AddStatus = Status;
+        Status = RecommendMonitorModes->pMonitorSourceModeSetInterface->pfnCreateNewModeInfo(
+            RecommendMonitorModes->hMonitorSourceModeSet, &Mode);
         if (!NT_SUCCESS(Status)) {
-            if (Status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
-                Status = STATUS_SUCCESS;
-            }
-            (void)RecommendMonitorModes->pMonitorSourceModeSetInterface->pfnReleaseModeInfo(
-                RecommendMonitorModes->hMonitorSourceModeSet, Mode);
-        }
-        {
-            char Buf[288];
+            char Buf[224];
             MTK_LINE L;
             MtkLineInit(&L, Buf, sizeof(Buf));
-            MtkLineStr(&L, "mtkmali: WDDM RecommendMonitorModes target=");
-            MtkLineDec(&L, (ULONG)RecommendMonitorModes->VideoPresentTargetId);
+            MtkLineStr(&L, "mtkmali: WDDM RecommendMonitorModes create_status=");
+            MtkLineHex(&L, (ULONG)Status);
             MtkLineStr(&L, " mode_info=");
             MtkLineHex(&L, (ULONG)(ULONG_PTR)Mode);
-            MtkLineStr(&L, " add_status=");
-            MtkLineHex(&L, (ULONG)AddStatus);
-            MtkLineStr(&L, " effective_status=");
-            MtkLineHex(&L, (ULONG)Status);
+            MtkLineStr(&L, " hz=");
+            MtkLineDec(&L, RefreshHz);
+            MtkLineStr(&L, "\r\n");
+            MtkLogLine(&L);
+            if (!Added) {
+                return Status;
+            }
+            continue;
+        }
+        MtkFillPanelVideoSignal(Dev, &Mode->VideoSignalInfo, RefreshHz);
+        Mode->Origin = D3DKMDT_MCO_DRIVER;
+        Mode->Preference = (Index == 0) ? D3DKMDT_MP_PREFERRED :
+                                          D3DKMDT_MP_NOTPREFERRED;
+        Mode->ColorBasis = D3DKMDT_CB_SRGB;
+        Mode->ColorCoeffDynamicRanges.FirstChannel = 8;
+        Mode->ColorCoeffDynamicRanges.SecondChannel = 8;
+        Mode->ColorCoeffDynamicRanges.ThirdChannel = 8;
+        Mode->ColorCoeffDynamicRanges.FourthChannel = 8;
+        {
+            char Buf[448];
+            MTK_LINE L;
+            MtkLineInit(&L, Buf, sizeof(Buf));
+            MtkLineStr(&L, "mtkmali: WDDM monitor mode active=");
+            MtkLineDec(&L, Mode->VideoSignalInfo.ActiveSize.cx);
+            MtkLineStr(&L, "x");
+            MtkLineDec(&L, Mode->VideoSignalInfo.ActiveSize.cy);
+            MtkLineStr(&L, " total=");
+            MtkLineDec(&L, Mode->VideoSignalInfo.TotalSize.cx);
+            MtkLineStr(&L, "x");
+            MtkLineDec(&L, Mode->VideoSignalInfo.TotalSize.cy);
+            MtkLineStr(&L, " vsync=");
+            MtkLineDec(&L, Mode->VideoSignalInfo.VSyncFreq.Numerator);
+            MtkLineStr(&L, "/");
+            MtkLineDec(&L, Mode->VideoSignalInfo.VSyncFreq.Denominator);
+            MtkLineStr(&L, " hsync=");
+            MtkLineDec(&L, Mode->VideoSignalInfo.HSyncFreq.Numerator);
+            MtkLineStr(&L, "/");
+            MtkLineDec(&L, Mode->VideoSignalInfo.HSyncFreq.Denominator);
+            MtkLineStr(&L, " pclk=");
+            MtkLineDec(&L, (ULONG)Mode->VideoSignalInfo.PixelRate);
+            MtkLineStr(&L, " id=");
+            MtkLineDec(&L, (ULONG)Mode->Id);
+            MtkLineStr(&L, " pref=");
+            MtkLineDec(&L, (ULONG)Mode->Preference);
             MtkLineStr(&L, "\r\n");
             MtkLogLine(&L);
         }
+        Status = RecommendMonitorModes->pMonitorSourceModeSetInterface->pfnAddMode(
+            RecommendMonitorModes->hMonitorSourceModeSet, Mode);
+        {
+            NTSTATUS AddStatus = Status;
+            if (!NT_SUCCESS(Status)) {
+                if (Status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                    Status = STATUS_SUCCESS;
+                    Added = TRUE;
+                } else {
+                    (void)RecommendMonitorModes->pMonitorSourceModeSetInterface->pfnReleaseModeInfo(
+                        RecommendMonitorModes->hMonitorSourceModeSet, Mode);
+                }
+            } else {
+                Added = TRUE;
+            }
+            {
+                char Buf[288];
+                MTK_LINE L;
+                MtkLineInit(&L, Buf, sizeof(Buf));
+                MtkLineStr(&L, "mtkmali: WDDM RecommendMonitorModes target=");
+                MtkLineDec(&L, (ULONG)RecommendMonitorModes->VideoPresentTargetId);
+                MtkLineStr(&L, " hz=");
+                MtkLineDec(&L, RefreshHz);
+                MtkLineStr(&L, " mode_info=");
+                MtkLineHex(&L, (ULONG)(ULONG_PTR)Mode);
+                MtkLineStr(&L, " add_status=");
+                MtkLineHex(&L, (ULONG)AddStatus);
+                MtkLineStr(&L, " effective_status=");
+                MtkLineHex(&L, (ULONG)Status);
+                MtkLineStr(&L, "\r\n");
+                MtkLogLine(&L);
+            }
+        }
+        if (!NT_SUCCESS(Status)) {
+            if (!Added) {
+                FirstStatus = Status;
+                break;
+            }
+        }
     }
-    return Status;
+    return Added ? STATUS_SUCCESS : FirstStatus;
 }
 
 static NTSTATUS APIENTRY MtkDdiRecommendMonitorModes(
@@ -3544,32 +3943,50 @@ static NTSTATUS MtkAddSingleTargetMode(
     D3DKMDT_HVIDPNTARGETMODESET ModeSet,
     const char *Scope)
 {
-    D3DKMDT_VIDPN_TARGET_MODE *Mode = NULL;
-    NTSTATUS Status;
+    ULONG Index;
+    BOOLEAN Added = FALSE;
+    NTSTATUS FirstStatus = STATUS_SUCCESS;
 
-    Status = Interface->pfnCreateNewModeInfo(ModeSet, &Mode);
-    MtkLogStepStatus(Scope, "Target.CreateNewModeInfo", Status);
-    if (!NT_SUCCESS(Status)) {
-        MtkLogTargetModeInfo(Scope, "Target.CreateNew",
+    for (Index = 0; Index < MTK_PANEL_REFRESH_COUNT; Index++) {
+        D3DKMDT_VIDPN_TARGET_MODE *Mode = NULL;
+        NTSTATUS Status;
+        ULONG RefreshHz = g_MtkPanelRefreshHz[Index];
+
+        Status = Interface->pfnCreateNewModeInfo(ModeSet, &Mode);
+        MtkLogStepStatus(Scope, "Target.CreateNewModeInfo", Status);
+        if (!NT_SUCCESS(Status)) {
+            MtkLogTargetModeInfo(Scope, "Target.CreateNew",
+                                 Mode, Interface, ModeSet, Status);
+            if (!Added) {
+                return Status;
+            }
+            continue;
+        }
+        /* Preserve the unique target mode Id assigned by pfnCreateNewModeInfo. */
+        MtkFillTargetVideoSignal(Dev, &Mode->VideoSignalInfo, RefreshHz);
+        Mode->WireFormatAndPreference.Value = 0;
+        Mode->Preference = (Index == 0) ? D3DKMDT_MP_PREFERRED :
+                                          D3DKMDT_MP_NOTPREFERRED;
+
+        Status = Interface->pfnAddMode(ModeSet, Mode);
+        MtkLogTargetModeInfo(Scope, "Target.AddMode",
                              Mode, Interface, ModeSet, Status);
-        return Status;
-    }
-    /* Preserve the unique target mode Id assigned by pfnCreateNewModeInfo. */
-    MtkFillTargetVideoSignal(Dev, &Mode->VideoSignalInfo);
-    Mode->WireFormatAndPreference.Value = 0;
-    Mode->Preference = D3DKMDT_MP_PREFERRED;
-
-    Status = Interface->pfnAddMode(ModeSet, Mode);
-    MtkLogTargetModeInfo(Scope, "Target.AddMode",
-                         Mode, Interface, ModeSet, Status);
-    if (!NT_SUCCESS(Status)) {
-        NTSTATUS ReleaseStatus = Interface->pfnReleaseModeInfo(ModeSet, Mode);
-        UNREFERENCED_PARAMETER(ReleaseStatus);
-        if (Status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
-            return STATUS_SUCCESS;
+        if (!NT_SUCCESS(Status)) {
+            NTSTATUS ReleaseStatus = Interface->pfnReleaseModeInfo(ModeSet, Mode);
+            UNREFERENCED_PARAMETER(ReleaseStatus);
+            if (Status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                Added = TRUE;
+                continue;
+            }
+            if (!Added) {
+                FirstStatus = Status;
+                break;
+            }
+        } else {
+            Added = TRUE;
         }
     }
-    return Status;
+    return Added ? STATUS_SUCCESS : FirstStatus;
 }
 
 static BOOLEAN MtkSourceModeSetWasConsumed(NTSTATUS Status)
@@ -4204,6 +4621,16 @@ static BOOLEAN MtkTargetModeMatches(const MTK_WDDM_DEV *Dev,
     if (Signal->ScanLineOrdering != D3DDDI_VSSLO_PROGRESSIVE) {
         return FALSE;
     }
+    if (Signal->VSyncFreq.Denominator != 0 &&
+        Signal->VSyncFreq.Denominator != D3DKMDT_FREQUENCY_NOTSPECIFIED &&
+        Signal->VSyncFreq.Numerator != D3DKMDT_FREQUENCY_NOTSPECIFIED) {
+        ULONG Hz = (Signal->VSyncFreq.Numerator +
+                    (Signal->VSyncFreq.Denominator / 2U)) /
+                   Signal->VSyncFreq.Denominator;
+        if (MtkPanelRefreshIndex(Hz) >= MTK_PANEL_REFRESH_COUNT) {
+            return FALSE;
+        }
+    }
     return TRUE;
 }
 
@@ -4218,6 +4645,10 @@ static NTSTATUS APIENTRY MtkDdiCommitVidPn(
     D3DKMDT_HVIDPNTOPOLOGY Topology = 0;
     D3DKMDT_HVIDPNSOURCEMODESET SourceModeSet = 0;
     const D3DKMDT_VIDPN_SOURCE_MODE *PinnedSourceMode = NULL;
+    D3DKMDT_HVIDPNTARGETMODESET TargetModeSet = 0;
+    const DXGK_VIDPNTARGETMODESET_INTERFACE *TargetModeSetInterface = NULL;
+    const D3DKMDT_VIDPN_TARGET_MODE *PinnedTargetMode = NULL;
+    ULONG RequestedRefreshHz = MTK_PANEL_DEFAULT_REFRESH_HZ;
     SIZE_T NumPaths = 0;
     SIZE_T NumPathsFromSource = 0;
     NTSTATUS Status;
@@ -4312,6 +4743,49 @@ static NTSTATUS APIENTRY MtkDdiCommitVidPn(
         goto Exit;
     }
 
+    {
+        NTSTATUS TargetStatus = VidPnInterface->pfnAcquireTargetModeSet(
+            CommitVidPn->hFunctionalVidPn, 0, &TargetModeSet,
+            &TargetModeSetInterface);
+        MtkLogStepStatus("CommitVidPn", "AcquireTargetModeSet", TargetStatus);
+        if (NT_SUCCESS(TargetStatus) && TargetModeSetInterface != NULL) {
+            TargetStatus = TargetModeSetInterface->pfnAcquirePinnedModeInfo(
+                TargetModeSet, &PinnedTargetMode);
+            MtkLogStepStatus("CommitVidPn", "Target.AcquirePinnedModeInfo",
+                             TargetStatus);
+            if (!NT_SUCCESS(TargetStatus)) {
+                PinnedTargetMode = NULL;
+            }
+        } else {
+            TargetModeSet = 0;
+            TargetModeSetInterface = NULL;
+        }
+    }
+    if (PinnedTargetMode != NULL) {
+        ULONG Num = PinnedTargetMode->VideoSignalInfo.VSyncFreq.Numerator;
+        ULONG Den = PinnedTargetMode->VideoSignalInfo.VSyncFreq.Denominator;
+        if (Num != D3DKMDT_FREQUENCY_NOTSPECIFIED &&
+            Den != 0 && Den != D3DKMDT_FREQUENCY_NOTSPECIFIED) {
+            ULONG Hz = (Num + (Den / 2U)) / Den;
+            if (MtkPanelRefreshIndex(Hz) < MTK_PANEL_REFRESH_COUNT) {
+                RequestedRefreshHz = Hz;
+            }
+        }
+        {
+            char Buf[256];
+            MTK_LINE L;
+            MtkLineInit(&L, Buf, sizeof(Buf));
+            MtkLineStr(&L, "mtkmali: WDDM CommitVidPn target mode vsync=");
+            MtkLineDec(&L, Num);
+            MtkLineStr(&L, "/");
+            MtkLineDec(&L, Den);
+            MtkLineStr(&L, " requested_hz=");
+            MtkLineDec(&L, RequestedRefreshHz);
+            MtkLineStr(&L, "\r\n");
+            MtkLogLine(&L);
+        }
+    }
+
     Status = TopologyInterface->pfnGetNumPathsFromSource(
         Topology, CommitVidPn->AffectedVidPnSourceId, &NumPathsFromSource);
     MtkLogStepStatus("CommitVidPn", "GetNumPathsFromSource", Status);
@@ -4375,6 +4849,8 @@ static NTSTATUS APIENTRY MtkDdiCommitVidPn(
         }
     }
 
+    MtkPanelApplyRefresh(Dev, RequestedRefreshHz);
+
     /* Rev15: blank once for the initial PnP/mode commit, then preserve the
      * existing scanout content across later re-commits.  A mode re-commit
      * while DWM is static must not wipe the panel to black waiting for a
@@ -4399,6 +4875,16 @@ static NTSTATUS APIENTRY MtkDdiCommitVidPn(
     Status = STATUS_SUCCESS;
 
 Exit:
+    if (TargetModeSetInterface != NULL && PinnedTargetMode != NULL &&
+        TargetModeSet != 0) {
+        (void)TargetModeSetInterface->pfnReleaseModeInfo(TargetModeSet,
+                                                         PinnedTargetMode);
+    }
+    if (VidPnInterface != NULL && TargetModeSet != 0 &&
+        CommitVidPn->hFunctionalVidPn != 0) {
+        (void)VidPnInterface->pfnReleaseTargetModeSet(
+            CommitVidPn->hFunctionalVidPn, TargetModeSet);
+    }
     if (SourceModeSetInterface != NULL && PinnedSourceMode != NULL &&
         SourceModeSet != 0) {
         (void)SourceModeSetInterface->pfnReleaseModeInfo(SourceModeSet,
@@ -5104,7 +5590,6 @@ static NTSTATUS APIENTRY MtkDdiControlInterrupt(
     BOOLEAN EnableInterrupt)
 {
     MTK_WDDM_DEV *Dev = (MTK_WDDM_DEV *)hAdapter;
-    LARGE_INTEGER Due;
 
     if (!MtkIsActive(Dev)) {
         return STATUS_UNSUCCESSFUL;
@@ -5112,17 +5597,12 @@ static NTSTATUS APIENTRY MtkDdiControlInterrupt(
     if (InterruptType != DXGK_INTERRUPT_DISPLAYONLY_VSYNC) {
         return STATUS_NOT_SUPPORTED;
     }
-
     if (EnableInterrupt) {
         InterlockedIncrement(&Dev->VsyncEnableCount);
-        if (InterlockedCompareExchange(&Dev->VsyncEnabled, 1, 0) == 0) {
-            Dev->LastVsyncQpc = KeQueryPerformanceCounter(NULL);
-            Due.QuadPart = MTK_VSYNC_PERIOD_100NS;
-            KeSetTimer(&Dev->VsyncTimer, Due, &Dev->VsyncDpc);
-        }
+        MtkVsyncNotifyEnable(Dev);
     } else {
         InterlockedIncrement(&Dev->VsyncDisableCount);
-        MtkVsyncStop(Dev);
+        MtkVsyncNotifyDisable(Dev);
     }
     return STATUS_SUCCESS;
 }
@@ -5136,7 +5616,9 @@ static NTSTATUS APIENTRY MtkDdiGetScanLine(
     ULONGLONG Elapsed;
     ULONGLONG Period;
     ULONGLONG Height;
+    ULONG Hz;
     ULONG Line;
+    LONGLONG QpcFreq;
 
     if (!MtkIsActive(Dev) || GetScanLine == NULL) {
         return STATUS_UNSUCCESSFUL;
@@ -5147,7 +5629,9 @@ static NTSTATUS APIENTRY MtkDdiGetScanLine(
     InterlockedIncrement(&Dev->ScanLineCallCount);
     Now = KeQueryPerformanceCounter(NULL);
     Elapsed = (ULONGLONG)(Now.QuadPart - Dev->LastVsyncQpc.QuadPart);
-    Period = (ULONGLONG)Dev->QpcFreq / 60ULL;
+    Hz = MtkVsyncCurrentHz(Dev);
+    QpcFreq = (Dev->QpcFreq > 0) ? Dev->QpcFreq : 1;
+    Period = (ULONGLONG)QpcFreq / (ULONGLONG)Hz;
     if (Period == 0) {
         Period = 1;
     }
@@ -5184,7 +5668,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         MtkLineDec(&L, (ULONG)MTK_WDDM_ENABLE_VSYNC_DDI);
         MtkLineStr(&L, " pointer_ddi=");
         MtkLineDec(&L, (ULONG)MTK_WDDM_ENABLE_POINTER_DDI);
-        MtkLineStr(&L, " rev=17 wddmversion_override=0x2300 vsync_ddi_override=0 emu_vsync=1 target_freq=unspecified mdl_source=1 fullscreen_present=1 x8_srgb_modes=1 keep_mode_set=1 recommend_functional=1 moves_screen=1 no_commit_blackout=1 present_fullscan=1 pointer_soft=1 brightness_log_unlocked=1 dod_extended=1 update_link_info=success displayid=NOT_SUPPORTED colorimetry=zero-success\r\n");
+        MtkLineStr(&L, " rev=18 wddmversion_override=0x2300 vsync_thread=1 target_freq=specified panel_refresh=60/90/120 panel_name=M9_42_02_0A mdl_source=1 fullscreen_present=1 x8_srgb_modes=1 keep_mode_set=1 recommend_functional=1 moves_screen=1 no_commit_blackout=1 present_fullscan=1 pointer_soft=1 brightness_log_unlocked=1 dod_extended=1 update_link_info=success displayid=NOT_SUPPORTED colorimetry=zero-success\r\n");
         MtkLogLine(&L);
     }
 

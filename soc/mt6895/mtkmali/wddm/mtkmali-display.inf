@@ -12,7 +12,7 @@ Signature   = "$Windows NT$"
 Class       = Display
 ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider    = %MfgName%
-DriverVer   = 01/01/2027,0.4.2.0
+DriverVer   = 01/01/2027,0.4.3.0
 CatalogFile = mtkmali-display.cat
 PnpLockdown = 1
 
